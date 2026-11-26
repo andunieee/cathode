@@ -1,4 +1,4 @@
-//! The suggestions of the home page: every two days, a round picks a few videos at random among
+//! The suggestions of the home page: every twelve hours, a round picks a few videos at random among
 //! the recent ones of the history and the newest unwatched ones of the subscriptions feed, asks
 //! YouTube what it suggests next to each, one request at a time, and merges the answers. The
 //! videos suggested next to more of them come first, then the ones suggested higher up.
@@ -27,13 +27,13 @@ struct Suggested {
 }
 
 /// How long a round's suggestions last before the next round starts.
-const ROUND_SECONDS: i64 = 2 * 24 * 60 * 60;
+const ROUND_SECONDS: i64 = 12 * 60 * 60;
 /// How many of the latest videos of the history are picked from, and how many are picked.
 const RECENT_HISTORY: usize = 100;
-const HISTORY_PICKS: usize = 10;
+const HISTORY_PICKS: usize = 12;
 /// The same for the newest unwatched videos of the feed.
 const RECENT_FEED: usize = 30;
-const FEED_PICKS: usize = 5;
+const FEED_PICKS: usize = 6;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,7 +155,7 @@ fn wanted(entry: &Entry) -> bool {
     !history::is_watched(&entry.id) && !subscriptions::is_subscribed(&entry.channel_id)
 }
 
-/// Starts a round if the last one is two days old, unless the feed is still loading.
+/// Starts a round if the last one is twelve hours old, unless the feed is still loading.
 fn start_round(state: &mut State) {
     let now = now();
     if now - state.file.round.started < ROUND_SECONDS {
