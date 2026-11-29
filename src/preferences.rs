@@ -220,8 +220,19 @@ fn general() -> adw::PreferencesPage {
             nav::default_language_changed();
         },
     );
+    let skip_channel_language = adw::SwitchRow::builder()
+        .title("Don't look up the language of channels")
+        .subtitle("Their titles come in the default language, unless one is chosen on their page")
+        .cursor(&crate::ui::pointer())
+        .active(current.skip_channel_language)
+        .build();
+    skip_channel_language.connect_active_notify(|row| {
+        let active = row.is_active();
+        save(|s| s.skip_channel_language = active);
+    });
     let languages = adw::PreferencesGroup::builder().title("Language").build();
     languages.add(&language);
+    languages.add(&skip_channel_language);
 
     let middle_thumbnails = adw::SwitchRow::builder()
         .title("Natural thumbnails extracted from the videos")

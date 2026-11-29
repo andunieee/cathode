@@ -982,7 +982,9 @@ async fn latest(
     let url = channel_videos_url(&channel_id);
     let rumble = channel_id.starts_with(RUMBLE_PREFIX);
     let found = match known {
-        None if !rumble => channel_language(&url).await,
+        None if !rumble && !crate::settings::get().skip_channel_language => {
+            channel_language(&url).await
+        }
         _ => None,
     };
     let language = known.or(found.clone());

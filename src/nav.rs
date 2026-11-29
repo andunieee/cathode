@@ -196,6 +196,9 @@ struct State {
     /// The channel that isn't subscribed to whose videos its page asked for, which are no longer
     /// wanted once the page is left.
     channel_request: Option<String>,
+    /// Channels whose titles are to be asked for again once the request going on is over,
+    /// because another language was chosen for them.
+    relist: HashSet<String>,
     /// Videos whose details were asked for, because the cache doesn't know them or to learn
     /// their original title.
     info_lookups: HashSet<String>,
@@ -290,6 +293,7 @@ thread_local! {
         shown_count: 0,
         listings: HashMap::new(),
         channel_request: None,
+        relist: HashSet::new(),
         pending_seek: None,
         positions: HashMap::new(),
         chapter_stop: None,
@@ -1511,6 +1515,7 @@ fn show() {
         ui.results_filter.set_criteria(&criteria);
     }
     clear_about(&ui);
+    ui.channel_language.set_visible(false);
     match page {
         Page::Search {
             query,
@@ -1568,6 +1573,7 @@ fn show() {
             ui.channel_entry.set_visible(true);
             ui.channel_link.set(Some(&crate::fetch::channel_url(&id)));
             show_channel_about(&id);
+            show_channel_language(&id);
 
             if query.is_empty() {
                 show_channel_videos(key, &id, &name);
@@ -1780,6 +1786,7 @@ pub fn init(requests: UnboundedSender<Request>) {
     with(|state| state.requests = Some(requests));
     profile::init();
     subscriptions::init();
+    channels::init();
     suggestions::init();
     collections::init();
     state::init();
@@ -4479,10 +4486,83 @@ fn refresh_subscriptions() {
     }
 }
 
-/// The language of a channel, which its titles are asked for in: the one kept with the
-/// subscription, which is known without reading all its videos, or the one kept with them.
+/// The language the titles of a channel are asked for in: the one the user chose for it, or the
+/// one it is in.
 pub fn channel_language(id: &str) -> Option<String> {
+    channels::chosen_language(id).or_else(|| original_language(id))
+}
+
+/// The language a channel is in, as found from its videos: the one kept with the subscription,
+/// which is known without reading all its videos, or the one kept with them.
+fn original_language(id: &str) -> Option<String> {
     subscriptions::language(id).or_else(|| channels::language(id))
+}
+
+/// Shows the language the channel shown is in, and the one chosen for its titles. Rumble has
+/// its titles in one language only.
+fn show_channel_language(id: &str) {
+    if is_rumble(id) {
+        return;
+    }
+    let ui = ui::get();
+    let chosen = channels::chosen_language(id);
+    let original = match original_language(id) {
+        Some(code) => format!("Original ({})", format::language_name(&code)),
+        // It is only looked up when there is none to ask for the titles in.
+        None if chosen.is_some() || settings::get().skip_channel_language => {
+            "Original (not looked up)".to_string()
+        }
+        None => "Original (not known yet)".to_string(),
+    };
+    let selected = chosen
+        .and_then(|code| settings::YOUTUBE_LANGUAGES.iter().position(|c| *c == code))
+        .map_or(0, |index| index as u32 + 1);
+    ui.syncing.set(true);
+    ui.channel_language_model.splice(0, 1, &[original.as_str()]);
+    ui.channel_language_choice.set_selected(selected);
+    ui.syncing.set(false);
+    // Only the one in charge of the restricted mode gets to change it.
+    ui.channel_language_choice
+        .set_sensitive(!profile::restricted());
+    ui.channel_language.set_visible(true);
+    update_details(&ui);
+}
+
+/// The language at `index` of the choice was chosen for the titles of the channel shown, the
+/// original one at 0. They are all asked for again in it.
+pub fn channel_language_chosen(index: u32) {
+    let Page::Channel { id, .. } = current() else {
+        return;
+    };
+    let language = index
+        .checked_sub(1)
+        .and_then(|index| settings::YOUTUBE_LANGUAGES.get(index as usize))
+        .map(|code| code.to_string());
+    if channels::chosen_language(&id) == language {
+        return;
+    }
+    if let Err(error) = channels::choose_language(&id, language) {
+        toast(&format!(
+            "Could not save the language of the channel: {error}"
+        ));
+        return;
+    }
+    show_channel_language(&id);
+    // A request going on asks in the language chosen before.
+    if channels::is_pending(&id) {
+        with(|state| state.relist.insert(id));
+    } else {
+        relist(&id);
+    }
+}
+
+/// Asks for all the videos of a channel again, now if its page is shown, otherwise with the next
+/// refresh or visit.
+fn relist(id: &str) {
+    channels::uncache(id);
+    if matches!(current(), Page::Channel { id: shown, .. } if shown == id) {
+        show_again();
+    }
 }
 
 /// Asks for the videos of a channel: all of them if it was never listed, the new ones otherwise.
@@ -4934,6 +5014,7 @@ fn clear_about(ui: &ui::Ui) {
 fn update_details(ui: &ui::Ui) {
     let any = ui.channel_link.row.is_visible()
         || ui.page_about.is_visible()
+        || ui.channel_language.is_visible()
         || ui.page_facts.first_child().is_some();
     ui.page_details.set_visible(any);
     ui.page_details_toggle.set_visible(any);
@@ -5785,6 +5866,11 @@ pub fn handle(response: Response) {
                 show_feed();
             }
             update_channel_videos(&channel_id);
+            if with(|state| state.relist.remove(&channel_id)) {
+                relist(&channel_id);
+            } else if matches!(current(), Page::Channel { id, .. } if id == channel_id) {
+                show_channel_language(&channel_id);
+            }
             update_feed_status();
             suggest_next();
         }

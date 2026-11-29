@@ -64,6 +64,9 @@ pub struct Settings {
     /// The language the titles of the listings and the subtitles are wanted in, like `en` or
     /// `pt-BR`. Empty for what YouTube gives by default.
     pub language: String,
+    /// Never looks up the language of channels, whose titles then come in the default language
+    /// unless one was chosen for them.
+    pub skip_channel_language: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +89,7 @@ impl Default for Settings {
             middle_thumbnails: true,
             hide_shorts: false,
             language: "en".to_string(),
+            skip_channel_language: false,
         }
     }
 }
@@ -222,7 +226,7 @@ pub fn valid_language(language: &str) -> bool {
 }
 
 /// The codes yt-dlp accepts for `youtube:lang`, case-sensitive; it refuses any other.
-const YOUTUBE_LANGUAGES: &[&str] = &[
+pub const YOUTUBE_LANGUAGES: &[&str] = &[
     "af", "az", "id", "ms", "bs", "ca", "cs", "da", "de", "et", "en-IN", "en-GB", "en", "es",
     "es-419", "es-US", "eu", "fil", "fr", "fr-CA", "gl", "hr", "zu", "is", "it", "sw", "lv", "lt",
     "hu", "nl", "no", "uz", "pl", "pt-PT", "pt", "ro", "sq", "sk", "sl", "sr-Latn", "fi", "sv",

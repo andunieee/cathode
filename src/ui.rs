@@ -83,6 +83,11 @@ pub struct Ui {
     pub page_details: gtk::Revealer,
     pub page_details_toggle: gtk::ToggleButton,
     pub page_facts: gtk::Box,
+    /// The language of the channel shown, in `page_details`, and the choice of the one its
+    /// titles are asked for in: the original one first, then those of `YOUTUBE_LANGUAGES`.
+    pub channel_language: gtk::Box,
+    pub channel_language_choice: gtk::DropDown,
+    pub channel_language_model: gtk::StringList,
     /// Narrows down the videos listed, the ones in `store`.
     pub results_filter: Rc<crate::filter::Filter>,
     pub store: gio::ListStore,
@@ -1105,6 +1110,41 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .build();
     let channel_link = LinkRow::new();
     let page_facts = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let channel_language_model = gtk::StringList::new(&["Original"]);
+    for code in crate::settings::YOUTUBE_LANGUAGES {
+        let name = crate::format::language_name(code);
+        let label = if name == *code {
+            name
+        } else {
+            format!("{name} ({code})")
+        };
+        channel_language_model.append(&label);
+    }
+    let channel_language_choice = gtk::DropDown::builder()
+        .model(&channel_language_model)
+        .enable_search(true)
+        .expression(gtk::PropertyExpression::new(
+            gtk::StringObject::static_type(),
+            None::<&gtk::Expression>,
+            "string",
+        ))
+        .cursor(&pointer())
+        .tooltip_text("The language the titles of the channel are asked for in")
+        .build();
+    channel_language_choice.connect_selected_notify(|choice| {
+        if !get().syncing.get() {
+            nav::channel_language_chosen(choice.selected());
+        }
+    });
+    let channel_language = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    channel_language.append(
+        &gtk::Label::builder()
+            .label("Titles in")
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    channel_language.append(&channel_language_choice);
+    channel_language.set_visible(false);
     let details_content = gtk::Box::new(gtk::Orientation::Vertical, 6);
     details_content.set_margin_start(12);
     details_content.set_margin_end(12);
@@ -1112,6 +1152,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
     details_content.append(&channel_link.row);
     details_content.append(&page_about);
     details_content.append(&page_facts);
+    details_content.append(&channel_language);
     let page_details = gtk::Revealer::builder()
         .child(&details_content)
         .visible(false)
@@ -2181,6 +2222,9 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         page_details,
         page_details_toggle,
         page_facts,
+        channel_language,
+        channel_language_choice,
+        channel_language_model,
         results_filter,
         store,
         video_picture,

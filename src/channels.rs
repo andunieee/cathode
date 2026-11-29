@@ -2,6 +2,8 @@
 //! a listing goes to): a file for each channel in `channels/`. Then only the videos uploaded
 //! since are asked for, and merged in. The subscriptions are kept up to date on every start and
 //! every quarter of an hour, the other channels when their page is visited.
+//! The languages chosen by the user for some channels, over the one the channel is in, live in
+//! `channel_languages.json` in the config directory.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +42,8 @@ struct State {
     pending: HashMap<String, String>,
     /// Why the last attempt failed, for the channels it did.
     failed: HashMap<String, String>,
+    /// The languages the user chose for channels, by id.
+    chosen: HashMap<String, String>,
 }
 
 thread_local! {
@@ -68,6 +72,22 @@ fn path(id: &str) -> PathBuf {
     crate::paths::cache()
         .join("channels")
         .join(format!("{name}.json"))
+}
+
+fn chosen_path() -> PathBuf {
+    crate::paths::config().join("channel_languages.json")
+}
+
+pub fn init() {
+    let path = chosen_path();
+    let chosen = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            crate::log::warning!("Cannot read {}: {error}", path.display());
+            HashMap::new()
+        }),
+        Err(_) => HashMap::new(),
+    };
+    with(|state| state.chosen = chosen);
 }
 
 /// Written aside and renamed so a crash can't leave a half-written file.
@@ -121,6 +141,33 @@ pub fn newest(id: &str) -> Vec<Entry> {
 
 pub fn language(id: &str) -> Option<String> {
     with(|state| channel(state, id).language.clone())
+}
+
+/// The language the user chose for a channel, over the one it is in.
+pub fn chosen_language(id: &str) -> Option<String> {
+    with(|state| state.chosen.get(id).cloned())
+}
+
+/// Chooses the language of a channel, or goes back to the one it is in with `None`.
+pub fn choose_language(id: &str, language: Option<String>) -> Result<(), String> {
+    with(|state| {
+        match language {
+            Some(language) => state.chosen.insert(id.to_string(), language),
+            None => state.chosen.remove(id),
+        };
+        let bytes = serde_json::to_vec_pretty(&state.chosen).map_err(|e| e.to_string())?;
+        write(&chosen_path(), bytes)
+    })
+}
+
+/// Forgets that all the videos of a channel were listed, so that they are all asked for again,
+/// like after the language of their titles changed. They are still shown until they come.
+pub fn uncache(id: &str) {
+    if let Err(error) = std::fs::remove_file(path(id))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log::warning!("Cannot delete the videos of {id}: {error}");
+    }
 }
 
 /// Keeps the language found for a channel, written with its videos.
