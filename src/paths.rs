@@ -143,7 +143,12 @@ pub fn local_data() -> PathBuf {
 mod tests {
     #[test]
     fn folders_are_absolute() {
-        for path in [super::config(), super::data(), super::cache(), super::local_data()] {
+        for path in [
+            super::config(),
+            super::data(),
+            super::cache(),
+            super::local_data(),
+        ] {
             assert!(path.is_absolute(), "{}", path.display());
             assert!(path.file_name().is_some(), "{}", path.display());
         }

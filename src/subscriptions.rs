@@ -82,8 +82,8 @@ fn load_latest(list: &[Subscription]) -> HashMap<String, Vec<Entry>> {
     let Ok(bytes) = std::fs::read(&path) else {
         return HashMap::new();
     };
-    let mut latest: HashMap<String, Vec<Entry>> = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| {
+    let mut latest: HashMap<String, Vec<Entry>> =
+        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             crate::log::warning!("Cannot read {}: {error}", path.display());
             HashMap::new()
         });

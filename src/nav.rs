@@ -13,6 +13,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::allowed;
 use crate::cache;
+use crate::channels;
 use crate::collections;
 use crate::controls;
 use crate::fetch::{
@@ -27,7 +28,6 @@ use crate::profile::{self, ChannelRef, Input, Item, PlaylistRef};
 use crate::settings;
 use crate::social;
 use crate::state::{self, CaptionMode};
-use crate::channels;
 use crate::subscriptions::{self, Subscription};
 use crate::suggestions;
 use crate::ui::{self, CacheRow, Ui};
@@ -5118,12 +5118,6 @@ fn update_feed_status() {
     ui.feed_status.set_tooltip_text(Some(&text));
 }
 
-/// Videos of the channel listing on screen go to the feed too.
-fn channel_listing_id(key: &str) -> Option<&str> {
-    let (id, query) = key.strip_prefix("c:")?.split_once(':')?;
-    query.is_empty().then_some(id)
-}
-
 // History page
 
 /// Shows the history from its latest video, as many as `shown` at first if it was shown before.
@@ -5649,15 +5643,6 @@ pub fn handle(response: Response) {
 
     match response {
         Response::Entries { key, entries } => {
-            // The videos of a channel's page may not repeat which channel they belong to.
-            let mut entries = entries;
-            if let Some(id) = channel_listing_id(&key) {
-                for entry in &mut entries {
-                    if entry.channel_id.is_empty() {
-                        entry.channel_id = id.to_string();
-                    }
-                }
-            }
             // A channel listing can carry the Shorts of the channel.
             let entries: Vec<Entry> = if key.starts_with("c:") && shorts_hidden() {
                 entries

@@ -24,8 +24,6 @@ const CHANNEL_VIDEOS_MAX_RESULTS: usize = 3000;
 /// How yt-dlp exits when `--break-match-filters` broke a listing off.
 const BROKE_OFF: i32 = 101;
 
-/// How many of a channel's newest videos the feed of the subscriptions shows.
-pub const LATEST_PER_CHANNEL: usize = 15;
 /// Channels whose newest videos are looked up at the same time.
 const LATEST_PARALLEL: usize = 3;
 /// Details of videos looked up at the same time.
@@ -257,7 +255,8 @@ pub enum Source {
         sort: SearchSort,
         filter: SearchFilter,
     },
-    /// A channel's uploads, or the results of searching inside that channel when `query` is set.
+    /// The results of searching inside a channel. Its uploads are asked for with
+    /// `Request::Latest`, and kept.
     Channel {
         id: String,
         query: String,
@@ -714,7 +713,10 @@ async fn run(
                         }),
                     }
                     let mut stops = stops.lock().unwrap();
-                    if stops.get(&channel_id).is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                    if stops
+                        .get(&channel_id)
+                        .is_some_and(|s| Arc::ptr_eq(s, &stop))
+                    {
                         stops.remove(&channel_id);
                     }
                 });
@@ -926,20 +928,6 @@ async fn listing(key: String, source: Source, on_response: &impl Fn(Response)) {
             format!("https://www.youtube.com/playlist?list={}", bare_id(&id)),
             CHANNEL_MAX_RESULTS,
         ),
-        // The titles are asked for in the language of the channel, so that they are the original
-        // ones.
-        Source::Channel {
-            id,
-            query,
-            language: own,
-        } if query.is_empty() => {
-            let url = channel_videos_url(&id);
-            language = match own {
-                None if !id.starts_with(RUMBLE_PREFIX) => channel_language(&url).await,
-                own => own,
-            };
-            (url, CHANNEL_VIDEOS_MAX_RESULTS)
-        }
         Source::Channel {
             id, language: own, ..
         } if id.starts_with(RUMBLE_PREFIX) => {
@@ -964,7 +952,7 @@ async fn listing(key: String, source: Source, on_response: &impl Fn(Response)) {
     };
 
     finish(
-        stream_listing(&key, &url, limit, &mut HashSet::new(), on_response, language)
+        stream_listing(&key, &url, limit, on_response, language)
             .await
             .err(),
     );
@@ -1016,7 +1004,6 @@ async fn latest(
                 "",
                 &url,
                 limit,
-                &mut HashSet::new(),
                 &|response| {
                     if let Response::Entries { entries, .. } = response {
                         send(entries);
@@ -1057,7 +1044,10 @@ async fn newer(
         return collect_listing(url, end, args).await;
     }
 
-    let mut args = vec!["--extractor-args".to_string(), "youtube:lang=en".to_string()];
+    let mut args = vec![
+        "--extractor-args".to_string(),
+        "youtube:lang=en".to_string(),
+    ];
     args.extend(filter);
     let dated = collect_listing(url, end, args).await?;
     if dated.is_empty() {
@@ -1313,8 +1303,7 @@ async fn collect_listing(url: &str, end: usize, extra: Vec<String>) -> Result<Ve
 
     // yt-dlp exits non-zero when it skipped some entries but still printed the rest, and when a
     // filter broke the listing off, maybe before the first one.
-    if entries.is_empty() && !output.status.success() && output.status.code() != Some(BROKE_OFF)
-    {
+    if entries.is_empty() && !output.status.success() && output.status.code() != Some(BROKE_OFF) {
         Err(error_line(&output.stderr))
     } else {
         Ok(entries)
@@ -1351,13 +1340,12 @@ async fn fill_dates(
     }
 }
 
-/// Streams what yt-dlp lists at `url`, up to `end` entries, skipping the ones in `seen`.
+/// Streams what yt-dlp lists at `url`, up to `end` entries, each once.
 /// Fails if nothing at all could be listed.
 async fn stream_listing(
     key: &str,
     url: &str,
     end: usize,
-    seen: &mut HashSet<String>,
     on_response: &impl Fn(Response),
     language: Option<String>,
 ) -> Result<(), String> {
@@ -1388,6 +1376,7 @@ async fn stream_listing(
     });
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = HashSet::new();
     let mut batch = Vec::new();
 
     loop {

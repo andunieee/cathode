@@ -10,7 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fetch::{Entry, LATEST_PER_CHANNEL, RUMBLE_PREFIX, bare_id};
+use crate::fetch::{Entry, RUMBLE_PREFIX, bare_id};
+
+/// How many of a channel's newest videos the feed of the subscriptions shows.
+const LATEST_PER_CHANNEL: usize = 15;
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,7 +204,11 @@ pub fn receive(id: &str, mut entries: Vec<Entry>) {
 fn merge(top: &[Entry], known: &[Entry]) -> Vec<Entry> {
     let listed: HashSet<&str> = top.iter().map(|entry| entry.id.as_str()).collect();
     top.iter()
-        .chain(known.iter().filter(|entry| !listed.contains(entry.id.as_str())))
+        .chain(
+            known
+                .iter()
+                .filter(|entry| !listed.contains(entry.id.as_str())),
+        )
         .cloned()
         .collect()
 }
