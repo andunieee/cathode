@@ -19,10 +19,12 @@ const SEARCH_MAX_RESULTS: usize = 100;
 const CHANNEL_MAX_RESULTS: usize = 1000;
 /// How much of a Rumble channel is listed, each of its videos taking a request of its own.
 const RUMBLE_MAX_RESULTS: usize = 30;
-/// How much of a long listing is fetched first, to have something to show early.
-const FIRST_PAGE: usize = 30;
+/// How many of the videos of a channel are listed on its page, and kept for a subscription.
+const CHANNEL_VIDEOS_MAX_RESULTS: usize = 3000;
+/// How yt-dlp exits when `--break-match-filters` broke a listing off.
+const BROKE_OFF: i32 = 101;
 
-/// How many of a channel's newest videos the subscriptions keep.
+/// How many of a channel's newest videos the feed of the subscriptions shows.
 pub const LATEST_PER_CHANNEL: usize = 15;
 /// Channels whose newest videos are looked up at the same time.
 const LATEST_PARALLEL: usize = 3;
@@ -149,7 +151,7 @@ pub fn bare_id(id: &str) -> &str {
     id.strip_prefix(YOUTUBE_PREFIX).unwrap_or(id)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     pub url: String,
@@ -318,11 +320,18 @@ pub enum Request {
         /// Whether to open what is found instead of adding it to the restricted mode.
         open: bool,
     },
-    /// The newest videos of a channel, for the subscriptions.
+    /// The videos of a channel, for the subscriptions: all of them, or the ones uploaded from
+    /// `after` on, in seconds since the epoch.
     Latest {
         channel_id: String,
         /// The language of the channel if it is known, otherwise it is looked for.
         language: Option<String>,
+        after: Option<i64>,
+    },
+    /// Stops the request for the videos of a channel, if one is going on. It is answered as one
+    /// that failed.
+    StopLatest {
+        channel_id: String,
     },
     /// What YouTube suggests to watch after a video, for the suggestions of the home page.
     Suggest {
@@ -374,7 +383,10 @@ impl Request {
             Request::Avatar { id } => format!("avatar of {id}"),
             Request::ChannelAbout { id } => format!("about of {id}"),
             Request::Resolve { .. } => "resolve a link".to_string(),
-            Request::Latest { channel_id, .. } => format!("latest videos of {channel_id}"),
+            Request::Latest {
+                channel_id, after, ..
+            } => format!("videos of {channel_id} after {after:?}"),
+            Request::StopLatest { channel_id } => format!("stop the videos of {channel_id}"),
             Request::Suggest { id } => format!("suggestions after {id}"),
             Request::Segments { id } => format!("sponsor segments of {id}"),
             Request::Storyboard { id, .. } => format!("storyboard of {id}"),
@@ -493,11 +505,17 @@ pub enum Response {
         id: String,
         about: ChannelAbout,
     },
+    /// Videos of a channel asked for with `Request::Latest`, which follow the ones sent before
+    /// for the same request, newest first.
     Latest {
         channel_id: String,
-        result: Result<Vec<Entry>, String>,
+        entries: Vec<Entry>,
+    },
+    LatestDone {
+        channel_id: String,
         /// The language found for a channel that had none.
         language: Option<String>,
+        error: Option<String>,
     },
     Resolved {
         result: Result<Item, String>,
@@ -580,6 +598,7 @@ async fn run(
     // Making one decodes the whole video, a few at once would slow the playback down.
     let storyboard_slots = Arc::new(Semaphore::new(1));
     let downloads: Arc<Mutex<HashMap<String, Arc<Notify>>>> = Default::default();
+    let latest_stops: Arc<Mutex<HashMap<String, Arc<Notify>>>> = Default::default();
     // The relay connections are shared by the syncs of all the people followed.
     let network = ritualistic::Network::new();
 
@@ -671,17 +690,39 @@ async fn run(
             Request::Latest {
                 channel_id,
                 language,
+                after,
             } => {
                 let slots = latest_slots.clone();
+                let stops = latest_stops.clone();
+                let stop = Arc::new(Notify::new());
+                stops
+                    .lock()
+                    .unwrap()
+                    .insert(channel_id.clone(), stop.clone());
                 tokio::spawn(async move {
-                    let _slot = slots.acquire().await;
-                    let (result, language) = latest(&channel_id, language).await;
-                    on_response(Response::Latest {
-                        result,
-                        channel_id,
-                        language,
-                    });
+                    let fetch = async {
+                        let _slot = slots.acquire().await;
+                        latest(channel_id.clone(), language, after, on_response.as_ref()).await;
+                    };
+                    // Dropping the listing kills yt-dlp.
+                    tokio::select! {
+                        () = fetch => {}
+                        () = stop.notified() => on_response(Response::LatestDone {
+                            channel_id: channel_id.clone(),
+                            language: None,
+                            error: Some("Stopped".to_string()),
+                        }),
+                    }
+                    let mut stops = stops.lock().unwrap();
+                    if stops.get(&channel_id).is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                        stops.remove(&channel_id);
+                    }
                 });
+            }
+            Request::StopLatest { channel_id } => {
+                if let Some(stop) = latest_stops.lock().unwrap().get(&channel_id) {
+                    stop.notify_one();
+                }
             }
             Request::Suggest { id } => {
                 tokio::spawn(async move {
@@ -885,13 +926,19 @@ async fn listing(key: String, source: Source, on_response: &impl Fn(Response)) {
             format!("https://www.youtube.com/playlist?list={}", bare_id(&id)),
             CHANNEL_MAX_RESULTS,
         ),
+        // The titles are asked for in the language of the channel, so that they are the original
+        // ones.
         Source::Channel {
             id,
             query,
             language: own,
         } if query.is_empty() => {
-            language = own;
-            (channel_videos_url(&id), CHANNEL_MAX_RESULTS)
+            let url = channel_videos_url(&id);
+            language = match own {
+                None if !id.starts_with(RUMBLE_PREFIX) => channel_language(&url).await,
+                own => own,
+            };
+            (url, CHANNEL_VIDEOS_MAX_RESULTS)
         }
         Source::Channel {
             id, language: own, ..
@@ -916,84 +963,120 @@ async fn listing(key: String, source: Source, on_response: &impl Fn(Response)) {
         },
     };
 
-    // yt-dlp only prints a listing once it has all of it, which takes a while for a long
-    // channel. A short one comes first so there is something to look at in the meantime.
-    let mut seen = HashSet::new();
-    if limit > SEARCH_MAX_RESULTS
-        && let Err(error) = stream_listing(
-            &key,
-            &url,
-            FIRST_PAGE,
-            &mut seen,
-            on_response,
-            language.clone(),
-        )
-        .await
-    {
-        return finish(Some(error));
-    }
     finish(
-        stream_listing(&key, &url, limit, &mut seen, on_response, language)
+        stream_listing(&key, &url, limit, &mut HashSet::new(), on_response, language)
             .await
             .err(),
     );
 }
 
-/// The newest videos of a channel, in its language so that their titles are the original ones.
-/// YouTube has no language for channels, so one that isn't known yet is taken from its newest
-/// video, and returned to be kept.
+/// The language of a channel, which YouTube has none for, taken from its newest video.
+async fn channel_language(url: &str) -> Option<String> {
+    let entries = collect_listing(url, 1, Vec::new()).await.ok()?;
+    let entry = entries.first().filter(|entry| !entry.url.is_empty())?;
+    info(&entry.url)
+        .await
+        .ok()?
+        .language
+        .filter(|language| crate::settings::valid_language(language))
+}
+
+/// The videos of a subscribed channel, newest first, in its language so that their titles are
+/// the original ones: all of them, or only the ones uploaded from `after` on. They are sent as
+/// `Response::Latest` as they come, then `Response::LatestDone` tells the language found for a
+/// channel that had none, to be kept.
 async fn latest(
-    channel_id: &str,
+    channel_id: String,
     known: Option<String>,
-) -> (Result<Vec<Entry>, String>, Option<String>) {
-    let url = channel_videos_url(channel_id);
-    let list = |language: Option<String>| {
-        let url = url.clone();
-        async move {
-            let entries = Mutex::new(Vec::new());
+    after: Option<i64>,
+    on_response: &impl Fn(Response),
+) {
+    let url = channel_videos_url(&channel_id);
+    let rumble = channel_id.starts_with(RUMBLE_PREFIX);
+    let found = match known {
+        None if !rumble => channel_language(&url).await,
+        _ => None,
+    };
+    let language = known.or(found.clone());
+    let limit = if rumble {
+        RUMBLE_MAX_RESULTS
+    } else {
+        CHANNEL_VIDEOS_MAX_RESULTS
+    };
+
+    let send = |entries: Vec<Entry>| {
+        on_response(Response::Latest {
+            channel_id: channel_id.clone(),
+            entries,
+        })
+    };
+    let result = match after {
+        None => {
             stream_listing(
                 "",
                 &url,
-                LATEST_PER_CHANNEL,
+                limit,
                 &mut HashSet::new(),
                 &|response| {
-                    if let Response::Entries { entries: batch, .. } = response {
-                        entries.lock().unwrap().extend(batch);
+                    if let Response::Entries { entries, .. } = response {
+                        send(entries);
                     }
                 },
                 language,
             )
-            .await?;
-            Ok::<_, String>(entries.into_inner().unwrap())
-        }
-    };
-
-    if known.is_some() || channel_id.starts_with(RUMBLE_PREFIX) {
-        return (list(known).await, None);
-    }
-
-    let entries = match list(None).await {
-        Ok(entries) => entries,
-        Err(error) => return (Err(error), None),
-    };
-    let found = match entries.first() {
-        Some(entry) if !entry.url.is_empty() => info(&entry.url)
             .await
-            .ok()
-            .and_then(|info| info.language)
-            .filter(|language| crate::settings::valid_language(language)),
-        _ => None,
-    };
-    let default = crate::settings::language();
-    match found {
-        // The titles asked for in the default language are already the right ones.
-        Some(language) if default.as_deref() != Some(language.as_str()) => {
-            // If this fails the titles we have are still good, and so is the language.
-            let entries = list(Some(language.clone())).await.unwrap_or(entries);
-            (Ok(entries), Some(language))
         }
-        found => (Ok(entries), found),
+        Some(after) => newer(&url, limit, after, language).await.map(send),
+    };
+    on_response(Response::LatestDone {
+        channel_id,
+        language: found,
+        error: result.err(),
+    });
+}
+
+/// The videos listed at `url` that were uploaded from `after` on, which come first. The listing
+/// stops at the first older one, which takes its dates, and those can only be read in English:
+/// in another language, the titles of as many videos are asked for again.
+async fn newer(
+    url: &str,
+    end: usize,
+    after: i64,
+    language: Option<String>,
+) -> Result<Vec<Entry>, String> {
+    // The videos without a date, like the upcoming ones, don't stop it.
+    let filter = [
+        "--break-match-filters".to_string(),
+        format!("timestamp>=?{after}"),
+    ];
+    let english = crate::settings::listing_language(language.clone())
+        .is_none_or(|language| language.starts_with("en"));
+    if english || rumble_channel_of_link(url).is_some() {
+        let mut args = crate::settings::language_args(language);
+        args.extend(filter);
+        return collect_listing(url, end, args).await;
     }
+
+    let mut args = vec!["--extractor-args".to_string(), "youtube:lang=en".to_string()];
+    args.extend(filter);
+    let dated = collect_listing(url, end, args).await?;
+    if dated.is_empty() {
+        return Ok(dated);
+    }
+    // If this fails the English titles will do.
+    let Ok(mut entries) =
+        collect_listing(url, dated.len(), crate::settings::language_args(language)).await
+    else {
+        return Ok(dated);
+    };
+    let dates: HashMap<&str, i64> = dated
+        .iter()
+        .filter_map(|entry| Some((entry.id.as_str(), entry.published?)))
+        .collect();
+    for entry in &mut entries {
+        entry.published = dates.get(entry.id.as_str()).copied();
+    }
+    Ok(entries)
 }
 
 const NO_SUGGESTIONS: &str = "YouTube returned no suggestions";
@@ -1189,11 +1272,10 @@ fn search_sp(sort: SearchSort, filter: SearchFilter) -> String {
     BASE64.encode(&sp)
 }
 
-/// Streams what yt-dlp lists at `url`, up to `end` entries, skipping the ones in `seen`.
-/// Fails if nothing at all could be listed.
-/// The yt-dlp command listing `url` up to `end` entries, one JSON line each. The results and
-/// channel pages keep paging forever, so the limit is needed.
-fn listing_command(url: &str, end: usize, language: Vec<String>) -> tokio::process::Command {
+/// The yt-dlp command listing `url` up to `end` entries, one JSON line each, printed as each page
+/// of the listing comes. The results and channel pages keep paging forever, so the limit is
+/// needed. `extra` are more arguments for yt-dlp.
+fn listing_command(url: &str, end: usize, extra: Vec<String>) -> tokio::process::Command {
     let mut command = crate::settings::yt_dlp();
     // The entries of a Rumble channel are bare links, the title and the date are only known
     // once each video has been looked at.
@@ -1207,34 +1289,50 @@ fn listing_command(url: &str, end: usize, language: Vec<String>) -> tokio::proce
             // the relative ones YouTube shows ("3 days ago").
             "--extractor-args",
             "youtubetab:approximate_date",
+            "--lazy-playlist",
             &format!("--playlist-end={end}"),
             "-j",
         ])
-        .args(language)
+        .args(extra)
         .arg(url);
     command
 }
 
+/// What yt-dlp lists at `url`, up to `end` entries, all at once.
+async fn collect_listing(url: &str, end: usize, extra: Vec<String>) -> Result<Vec<Entry>, String> {
+    let output = listing_command(url, end, extra)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let entries: Vec<Entry> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| parse_entry(&serde_json::from_str(line).ok()?))
+        .collect();
+
+    // yt-dlp exits non-zero when it skipped some entries but still printed the rest, and when a
+    // filter broke the listing off, maybe before the first one.
+    if entries.is_empty() && !output.status.success() && output.status.code() != Some(BROKE_OFF)
+    {
+        Err(error_line(&output.stderr))
+    } else {
+        Ok(entries)
+    }
+}
+
 /// The dates of what is listed at `url`, by video id, from a listing in English.
 async fn listing_dates(url: &str, end: usize) -> HashMap<String, i64> {
-    let output = listing_command(
+    collect_listing(
         url,
         end,
         vec!["--extractor-args".into(), "youtube:lang=en".into()],
     )
-    .stdin(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .output()
-    .await;
-    let Ok(output) = output else {
-        return HashMap::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| parse_entry(&serde_json::from_str(line).ok()?))
-        .filter_map(|entry| Some((entry.id, entry.published?)))
-        .collect()
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|entry| Some((entry.id, entry.published?)))
+    .collect()
 }
 
 /// Gives the entries without a date the one the English listing has.
@@ -1253,6 +1351,8 @@ async fn fill_dates(
     }
 }
 
+/// Streams what yt-dlp lists at `url`, up to `end` entries, skipping the ones in `seen`.
+/// Fails if nothing at all could be listed.
 async fn stream_listing(
     key: &str,
     url: &str,

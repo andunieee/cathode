@@ -3,6 +3,7 @@
 
 mod allowed;
 mod cache;
+mod channels;
 mod collections;
 mod controls;
 #[cfg(target_os = "linux")]

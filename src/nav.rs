@@ -27,6 +27,7 @@ use crate::profile::{self, ChannelRef, Input, Item, PlaylistRef};
 use crate::settings;
 use crate::social;
 use crate::state::{self, CaptionMode};
+use crate::channels;
 use crate::subscriptions::{self, Subscription};
 use crate::suggestions;
 use crate::ui::{self, CacheRow, Ui};
@@ -34,7 +35,7 @@ use crate::ui::{self, CacheRow, Ui};
 /// The videos shown at first on the history page, and each time it is scrolled to the end.
 const HISTORY_PAGE: usize = 10;
 /// How often the subscriptions are checked for new videos.
-const FEED_REFRESH_SECONDS: u32 = 30 * 60;
+const FEED_REFRESH_SECONDS: u32 = 15 * 60;
 /// How long to wait between asking for the suggestions of two videos.
 const SUGGESTION_WAIT_SECONDS: u32 = 30;
 /// How often the people followed are checked for new recommendations.
@@ -192,6 +193,9 @@ struct State {
     /// fetched, so going to another page doesn't wait on yt-dlp again.
     listings: HashMap<String, Rc<RefCell<Listing>>>,
     infos: HashMap<String, VideoInfo>,
+    /// The channel that isn't subscribed to whose videos its page asked for, which are no longer
+    /// wanted once the page is left.
+    channel_request: Option<String>,
     /// Videos whose details were asked for, because the cache doesn't know them or to learn
     /// their original title.
     info_lookups: HashSet<String>,
@@ -285,6 +289,7 @@ thread_local! {
         index: 0,
         shown_count: 0,
         listings: HashMap::new(),
+        channel_request: None,
         pending_seek: None,
         positions: HashMap::new(),
         chapter_stop: None,
@@ -1173,8 +1178,9 @@ pub fn set_restricted(restricted: bool) {
     show();
     // The videos watched belong to the history of the mode that is now on.
     crate::ui::refresh_watched();
+    // The channels to keep up to date are not the same in the restricted mode.
+    refresh_feed();
     if !restricted {
-        refresh_feed();
         suggest_next();
     }
 }
@@ -1498,6 +1504,7 @@ fn show() {
     ui.back.set_sensitive(can_back);
     ui.forward.set_sensitive(can_forward);
 
+    stop_left_channel(&page);
     let key = page.key();
     // Each page of results has its own filter, cleared on one not shown before.
     if page.is_listing() {
@@ -1562,15 +1569,19 @@ fn show() {
             ui.channel_link.set(Some(&crate::fetch::channel_url(&id)));
             show_channel_about(&id);
 
-            let language = subscriptions::language(&id);
-            show_listing(
-                key,
-                Source::Channel {
-                    id,
-                    query,
-                    language,
-                },
-            );
+            if query.is_empty() {
+                show_channel_videos(key, &id, &name);
+            } else {
+                let language = subscriptions::language(&id);
+                show_listing(
+                    key,
+                    Source::Channel {
+                        id,
+                        query,
+                        language,
+                    },
+                );
+            }
         }
         Page::Video(entry) => {
             ui.stack.set_visible_child_name("video");
@@ -1953,6 +1964,92 @@ fn show_allowed(key: String, query: &str) {
     // A search that found everything at once is done already.
     if !listing.borrow().done {
         with(|state| state.allowed_search = Some((id, key)));
+    }
+}
+
+/// The videos kept of a channel, which its page shows.
+fn channel_listing(id: &str) -> Listing {
+    Listing {
+        entries: channels::videos(id)
+            .into_iter()
+            .filter(|entry| !(shorts_hidden() && entry.is_short()))
+            .collect(),
+        channels: Vec::new(),
+        done: !channels::is_pending(id),
+    }
+}
+
+/// Shows the page of a channel from the videos kept of it. Those of a subscription (or of an
+/// allowed channel in the restricted mode) are kept up to date by the refreshes of the feed, the
+/// others' are asked for, all of them for a channel never listed, the new ones otherwise.
+fn show_channel_videos(key: String, id: &str, name: &str) {
+    if !is_kept_up(id) {
+        request_videos(id, name);
+        with(|state| state.channel_request = Some(id.to_string()));
+    } else if !channels::is_cached(id) {
+        request_videos(id, name);
+    }
+    let listing = Rc::new(RefCell::new(channel_listing(id)));
+    with(|state| state.listings.insert(key.clone(), listing.clone()));
+    set_shown_listing(&listing);
+    show_entries(&ui::get(), &key, &listing);
+}
+
+/// Stops asking for the videos of a channel that isn't subscribed to once its page is left, so
+/// they are only kept if it stayed until they all came.
+fn stop_left_channel(page: &Page) {
+    let Some(id) = with(|state| state.channel_request.clone()) else {
+        return;
+    };
+    if matches!(page, Page::Channel { id: shown, query, .. } if *shown == id && query.is_empty()) {
+        return;
+    }
+    with(|state| state.channel_request = None);
+    if channels::is_pending(&id) && !is_kept_up(&id) {
+        send(Request::StopLatest { channel_id: id });
+    }
+}
+
+/// Shows the videos of a channel that came, if its page is on screen. Those that follow the ones
+/// shown are added after them, otherwise the page is filled again.
+fn update_channel_videos(id: &str) {
+    let Page::Channel {
+        id: shown, query, ..
+    } = current()
+    else {
+        return;
+    };
+    if shown != id || !query.is_empty() {
+        return;
+    }
+    let Some(listing) = shown_listing() else {
+        return;
+    };
+
+    let ui = ui::get();
+    let fresh = channel_listing(id);
+    let done = fresh.done;
+    let before = listing.borrow().entries.len();
+    let follows = fresh.entries.len() >= before
+        && listing
+            .borrow()
+            .entries
+            .iter()
+            .zip(&fresh.entries)
+            .all(|(old, new)| old.id == new.id);
+    let more = follows.then(|| fresh.entries[before..].to_vec());
+    *listing.borrow_mut() = fresh;
+    match more {
+        Some(more) => {
+            note_listed(&current().key(), &more);
+            append_entries(&ui, &more);
+            update_results_status();
+        }
+        None => show_entries(&ui, &current().key(), &listing),
+    }
+    if let Some(error) = channels::failure(id).filter(|_| done) {
+        ui.results_status
+            .set_text(&format!("Failed to load: {error}"));
     }
 }
 
@@ -4267,12 +4364,14 @@ pub fn toggle_subscription() {
     crate::log::info!("subscribing to {id}");
     if let Err(error) = subscriptions::subscribe(Subscription {
         id: id.clone(),
-        name,
+        name: name.clone(),
         language: None,
     }) {
         toast(&format!("Could not save the subscriptions: {error}"));
     }
-    request_latest(&id);
+    // What is kept of the channel is in the feed right away.
+    subscriptions::set_latest(&id, channels::newest(&id));
+    request_videos(&id, &name);
     refresh_subscriptions();
     update_subscribe_button();
 }
@@ -4380,23 +4479,55 @@ fn refresh_subscriptions() {
     }
 }
 
-fn request_latest(id: &str) {
-    if subscriptions::mark_pending(id) {
+/// Asks for the videos of a channel: all of them if it was never listed, the new ones otherwise.
+fn request_videos(id: &str, name: &str) {
+    if channels::start(id, name) {
+        // The newest videos of a subscription are known without reading all of them.
+        let mut newest = subscriptions::latest(id);
+        if newest.is_empty() {
+            newest = channels::newest(id);
+        }
         send(Request::Latest {
             channel_id: id.to_string(),
-            language: subscriptions::language(id),
+            language: subscriptions::language(id).or_else(|| channels::language(id)),
+            after: channels::after(id, &newest),
         });
     }
     update_feed_status();
 }
 
-/// Asks for the latest videos of every subscription.
-pub fn refresh_feed() {
+/// The channels the refreshes keep up to date, as `(id, name)`: the subscriptions, or the
+/// channels the restricted mode allows while it is on, which stand for them there.
+fn kept_up_channels() -> Vec<(String, String)> {
     if profile::restricted() {
-        return;
+        profile::read(|profile| {
+            profile
+                .channels
+                .iter()
+                .map(|channel| (channel.id.clone(), channel.name.clone()))
+                .collect()
+        })
+    } else {
+        subscriptions::list()
+            .into_iter()
+            .map(|subscription| (subscription.id, subscription.name))
+            .collect()
     }
-    for subscription in subscriptions::list() {
-        request_latest(&subscription.id);
+}
+
+fn is_kept_up(id: &str) -> bool {
+    if profile::restricted() {
+        profile::allows_channel(id)
+    } else {
+        subscriptions::is_subscribed(id)
+    }
+}
+
+/// Asks for the latest videos of every subscription, or of every channel the restricted mode
+/// allows while it is on.
+pub fn refresh_feed() {
+    for (id, name) in kept_up_channels() {
+        request_videos(&id, &name);
     }
 }
 
@@ -5538,17 +5669,7 @@ pub fn handle(response: Response) {
             };
 
             let listing = with(|state| state.listings.entry(key.clone()).or_default().clone());
-            let newest = {
-                let mut listing = listing.borrow_mut();
-                listing.entries.extend(entries.iter().cloned());
-                listing.entries.clone()
-            };
-
-            // A subscribed channel's page tells what's new there as well as a refresh would.
-            if let Some(id) = channel_listing_id(&key).filter(|id| subscriptions::is_subscribed(id))
-            {
-                subscriptions::set_latest(id, newest);
-            }
+            listing.borrow_mut().entries.extend(entries.iter().cloned());
 
             note_listed(&key, &entries);
 
@@ -5650,19 +5771,30 @@ pub fn handle(response: Response) {
         }
         Response::Latest {
             channel_id,
-            result,
-            language,
+            entries,
         } => {
-            if let Some(language) = language {
-                subscriptions::set_language(&channel_id, language);
-            }
-            match result {
-                Ok(entries) => subscriptions::set_latest(&channel_id, entries),
-                Err(error) => subscriptions::set_failed(&channel_id, error),
-            }
+            channels::receive(&channel_id, entries);
+            subscriptions::set_latest(&channel_id, channels::newest(&channel_id));
             if matches!(current(), Page::Home) && !profile::restricted() {
                 show_feed();
             }
+            update_channel_videos(&channel_id);
+        }
+        Response::LatestDone {
+            channel_id,
+            language,
+            error,
+        } => {
+            if let Some(language) = language {
+                subscriptions::set_language(&channel_id, language.clone());
+                channels::set_language(&channel_id, language);
+            }
+            channels::finish(&channel_id, error);
+            if matches!(current(), Page::Home) && !profile::restricted() {
+                show_feed();
+            }
+            update_channel_videos(&channel_id);
+            update_feed_status();
             suggest_next();
         }
         Response::Suggested { id, result } => {

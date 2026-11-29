@@ -1,14 +1,16 @@
 //! The local subscriptions: channels followed without an account. They live in
-//! `subscriptions.json` in the config directory of the app. The latest videos of each channel
-//! are only kept in memory, they are asked for again on every start and every half hour.
+//! `subscriptions.json` in the config directory of the app. Their videos are kept with the
+//! other channels' (see `channels`), and the newest ones of each in `feed_v1.json` in the cache
+//! directory, so the feed can be shown right away on start without reading all of them.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fetch::{Entry, LATEST_PER_CHANNEL};
+use crate::channels;
+use crate::fetch::Entry;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subscription {
@@ -29,12 +31,8 @@ struct File {
 #[derive(Default)]
 struct State {
     list: Vec<Subscription>,
-    /// The latest videos of each channel, newest first.
+    /// The newest videos of each channel, the ones of the feed, newest first.
     latest: HashMap<String, Vec<Entry>>,
-    /// Channels whose latest videos were asked for and haven't come yet.
-    pending: HashSet<String>,
-    /// Why the last attempt failed, for the channels it did.
-    failed: HashMap<String, String>,
 }
 
 thread_local! {
@@ -49,18 +47,48 @@ fn path() -> PathBuf {
     crate::paths::config().join("subscriptions.json")
 }
 
-fn save(list: &[Subscription]) -> Result<(), String> {
-    let path = path();
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+fn latest_path() -> PathBuf {
+    crate::paths::cache().join("feed_v1.json")
+}
 
-    // Written aside and renamed so a crash can't leave a half-written file.
+/// Written aside and renamed so a crash can't leave a half-written file.
+fn write(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(temporary, path).map_err(|e| e.to_string())
+}
+
+fn save(list: &[Subscription]) -> Result<(), String> {
     let file = File {
         subscriptions: list.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
-    std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(temporary, path).map_err(|e| e.to_string())
+    write(&path(), bytes)
+}
+
+fn save_latest(latest: &HashMap<String, Vec<Entry>>) {
+    let saved = serde_json::to_vec(latest)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| write(&latest_path(), bytes));
+    if let Err(error) = saved {
+        crate::log::warning!("Cannot save the latest videos of the subscriptions: {error}");
+    }
+}
+
+/// The latest videos kept from the last run, for the channels still subscribed to.
+fn load_latest(list: &[Subscription]) -> HashMap<String, Vec<Entry>> {
+    let path = latest_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let mut latest: HashMap<String, Vec<Entry>> = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| {
+            crate::log::warning!("Cannot read {}: {error}", path.display());
+            HashMap::new()
+        });
+    latest.retain(|id, _| list.iter().any(|s| s.id == *id));
+    latest
 }
 
 pub fn init() {
@@ -74,7 +102,11 @@ pub fn init() {
             }),
         Err(_) => Vec::new(),
     };
-    with(|state| state.list = list);
+    let latest = load_latest(&list);
+    with(|state| {
+        state.list = list;
+        state.latest = latest;
+    });
 }
 
 pub fn list() -> Vec<Subscription> {
@@ -115,57 +147,50 @@ pub fn subscribe(subscription: Subscription) -> Result<(), String> {
 pub fn unsubscribe(id: &str) -> Result<(), String> {
     with(|state| {
         state.list.retain(|s| s.id != id);
-        state.latest.remove(id);
-        state.pending.remove(id);
-        state.failed.remove(id);
+        if state.latest.remove(id).is_some() {
+            save_latest(&state.latest);
+        }
         save(&state.list)
     })
 }
 
-/// Notes that the latest videos of the channel are being asked for. False if that is already
-/// going on.
-pub fn mark_pending(id: &str) -> bool {
-    with(|state| state.pending.insert(id.to_string()))
-}
-
+/// How many of the channels are being checked.
 pub fn pending_count() -> usize {
-    with(|state| state.pending.len())
+    with(|state| {
+        state
+            .list
+            .iter()
+            .filter(|s| channels::is_pending(&s.id))
+            .count()
+    })
 }
 
-/// Takes the newest videos of a channel, which may come from its page as well as from a refresh.
-pub fn set_latest(id: &str, mut entries: Vec<Entry>) {
+/// The newest videos of a channel, kept for the feed. They come from `channels::newest`.
+pub fn latest(id: &str) -> Vec<Entry> {
+    with(|state| state.latest.get(id).cloned().unwrap_or_default())
+}
+
+/// Takes the newest videos of a subscribed channel, for the feed.
+pub fn set_latest(id: &str, entries: Vec<Entry>) {
     with(|state| {
-        state.pending.remove(id);
-        let Some(subscription) = state.list.iter().find(|s| s.id == id) else {
+        if !state.list.iter().any(|s| s.id == id) || state.latest.get(id) == Some(&entries) {
             return;
-        };
-
-        entries.truncate(LATEST_PER_CHANNEL);
-        for entry in &mut entries {
-            if entry.channel.is_empty() {
-                entry.channel = subscription.name.clone();
-            }
-            if entry.channel_id.is_empty() {
-                entry.channel_id = id.to_string();
-            }
         }
-        state.failed.remove(id);
         state.latest.insert(id.to_string(), entries);
-    });
-}
-
-pub fn set_failed(id: &str, error: String) {
-    with(|state| {
-        state.pending.remove(id);
-        if state.list.iter().any(|s| s.id == id) {
-            state.failed.insert(id.to_string(), error);
-        }
+        save_latest(&state.latest);
     });
 }
 
 /// How many channels could not be refreshed, and why for one of them.
 pub fn failures() -> (usize, Option<String>) {
-    with(|state| (state.failed.len(), state.failed.values().next().cloned()))
+    let failed: Vec<String> = with(|state| {
+        state
+            .list
+            .iter()
+            .filter_map(|s| channels::failure(&s.id))
+            .collect()
+    });
+    (failed.len(), failed.into_iter().next())
 }
 
 /// The latest videos of every channel, newest first. The dates of listings are only approximate
