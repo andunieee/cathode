@@ -1572,7 +1572,7 @@ fn show() {
             if query.is_empty() {
                 show_channel_videos(key, &id, &name);
             } else {
-                let language = subscriptions::language(&id);
+                let language = channel_language(&id);
                 show_listing(
                     key,
                     Source::Channel {
@@ -4479,6 +4479,12 @@ fn refresh_subscriptions() {
     }
 }
 
+/// The language of a channel, which its titles are asked for in: the one kept with the
+/// subscription, which is known without reading all its videos, or the one kept with them.
+pub fn channel_language(id: &str) -> Option<String> {
+    subscriptions::language(id).or_else(|| channels::language(id))
+}
+
 /// Asks for the videos of a channel: all of them if it was never listed, the new ones otherwise.
 fn request_videos(id: &str, name: &str) {
     if channels::start(id, name) {
@@ -4489,7 +4495,7 @@ fn request_videos(id: &str, name: &str) {
         }
         send(Request::Latest {
             channel_id: id.to_string(),
-            language: subscriptions::language(id).or_else(|| channels::language(id)),
+            language: channel_language(id),
             after: channels::after(id, &newest),
         });
     }

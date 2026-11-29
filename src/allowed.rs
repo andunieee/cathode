@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::fetch::{Entry, Request, Response, Source};
-use crate::{collections, nav, profile, subscriptions};
+use crate::{collections, nav, profile};
 
 /// The keys of the listings of these searches, so `nav` leaves them alone.
 const KEY_PREFIX: &str = "allowed:";
@@ -130,7 +130,7 @@ pub fn start(query: &str, sink: Sink) -> u64 {
                     Source::Channel {
                         id: channel.id.clone(),
                         query: query.clone(),
-                        language: subscriptions::language(&channel.id),
+                        language: nav::channel_language(&channel.id),
                     },
                 )
             }));
