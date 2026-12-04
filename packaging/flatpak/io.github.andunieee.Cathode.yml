@@ -92,6 +92,8 @@ modules:
         CARGO_HOME: /run/build/cathode/cargo
         # libmpv is installed in /app/lib; cc does not search it by default
         LIBRARY_PATH: /app/lib
+      secret-env:
+        - CATHODE_VERSION
     build-commands:
       - cargo --offline build --release --locked
       - install -Dm755 target/release/cathode -t /app/bin

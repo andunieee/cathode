@@ -53,12 +53,6 @@ jobs:
         with:
           tool: cargo-deb
 
-      - name: Check the tag matches Cargo.toml
-        run: |
-          [ "${GITHUB_REF_TYPE}" = tag ] || exit 0
-          crate="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1)"
-          [ "v${crate}" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml version ${crate}"; exit 1; }
-
       - name: Build
         run: cargo build --release --locked
 
@@ -70,7 +64,7 @@ jobs:
           mkdir -p dist
           tar -czf "dist/cathode-linux-x86_64-${TAG}.tar.gz" -C target/release cathode
 
-          cargo deb --no-build --output "dist/cathode-linux-amd64-${TAG}.deb"
+          cargo deb --no-build --deb-version "${TAG#v}-1" --output "dist/cathode-linux-amd64-${TAG}.deb"
 
           mkdir -p AppDir/usr/bin \
             AppDir/usr/share/applications \
@@ -194,7 +188,7 @@ jobs:
           set -euo pipefail
           strip target/release/cathode
           mkdir -p dist
-          cargo generate-rpm --output "dist/cathode-linux-x86_64-${TAG}.rpm"
+          cargo generate-rpm -s "version = \"${TAG#v}\"" --output "dist/cathode-linux-x86_64-${TAG}.rpm"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -242,6 +236,8 @@ jobs:
           mv /var/lib/flatpak.upper /var/lib/flatpak
 
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        env:
+          CATHODE_VERSION: ${{ github.ref_name }}
         with:
           bundle: cathode-linux-x86_64-${{ github.ref_name }}.flatpak
           manifest-path: packaging/flatpak/io.github.andunieee.Cathode.yml

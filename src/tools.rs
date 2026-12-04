@@ -317,7 +317,7 @@ pub async fn update(report: impl Fn(Status)) {
     }
 
     let client = match reqwest::Client::builder()
-        .user_agent(concat!("cathode/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("cathode/", env!("CATHODE_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
     {
@@ -464,7 +464,7 @@ async fn resolve(client: &reqwest::Client, package: &Package) -> Result<Resolved
             // The redirect is read rather than followed: the address it leads to contains the
             // version, and the checksum lives next to it.
             let plain = reqwest::Client::builder()
-                .user_agent(concat!("cathode/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("cathode/", env!("CATHODE_VERSION")))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?;

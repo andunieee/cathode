@@ -1,6 +1,5 @@
 [package]
 name = "cathode"
-version = "0.5.4"
 authors = ["George V <andunie@cassis.cash>"]
 edition = "2024"
 license = "GPL-3.0-only"

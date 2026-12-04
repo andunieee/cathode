@@ -646,7 +646,7 @@ fn about_dialog() -> adw::AboutDialog {
         .application_name("Cathode")
         .developer_name("George V")
         .developers(["George V"])
-        .version(env!("CARGO_PKG_VERSION"))
+        .version(env!("CATHODE_VERSION"))
         .comments("Searches YouTube, downloads videos with yt-dlp and plays them in a built-in mpv player.")
         .website(WEBSITE)
         .issue_url(format!("{WEBSITE}/issues"))
@@ -805,7 +805,7 @@ fn about() -> adw::PreferencesPage {
     icon.add_css_class("icon-dropshadow");
     let name = gtk::Label::new(Some("Cathode"));
     name.add_css_class("title-1");
-    let version = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
+    let version = gtk::Label::new(Some(env!("CATHODE_VERSION")));
     version.add_css_class("dim-label");
     version.set_selectable(true);
     header.append(&icon);

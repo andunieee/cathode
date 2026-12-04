@@ -30,7 +30,7 @@ pub fn init() {
     }));
     info!(
         "cathode {} started, logging to {}",
-        env!("CARGO_PKG_VERSION"),
+        env!("CATHODE_VERSION"),
         path.display()
     );
 }
