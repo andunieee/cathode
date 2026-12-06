@@ -172,6 +172,10 @@ pub struct Ui {
     pub exit_theater_hover: gtk::EventControllerMotion,
     /// Whether the video fills the window, without the window taking the whole screen.
     pub theater: Cell<bool>,
+    /// Whether the video takes the whole screen, apart from the window being fullscreen.
+    pub fullscreen: Cell<bool>,
+    /// Whether the window was fullscreen already before the video, which keeps it so after.
+    pub was_fullscreen: Cell<bool>,
     pub player: Rc<Player>,
     pub player_status: gtk::Label,
     /// A quick message at the top of the video, like the volume after changing it.
@@ -2279,6 +2283,8 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         exit_theater,
         exit_theater_hover,
         theater: Cell::new(false),
+        fullscreen: Cell::new(false),
+        was_fullscreen: Cell::new(false),
         player,
         player_status,
         player_message,

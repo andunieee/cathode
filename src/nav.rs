@@ -2865,9 +2865,7 @@ pub fn stop_player() {
 fn unload_player() {
     let ui = ui::get();
     ui.theater.set(false);
-    if ui.window.is_fullscreen() {
-        ui.window.set_fullscreened(false);
-    }
+    leave_fullscreen(&ui);
     if let Some(window) = dock_player(&ui) {
         window.close();
     }
@@ -3258,8 +3256,7 @@ pub fn seek(fraction: f64) {
 /// Takes the whole screen, with only the video in it. Theater mode and fullscreen are separate.
 pub fn toggle_fullscreen() {
     let ui = ui::get();
-    let window = video_window(&ui);
-    let fullscreen = !window.is_fullscreen();
+    let fullscreen = !ui.fullscreen.get();
     // The player may still be waiting for the video to download.
     if fullscreen && !ui.player_frame.is_visible() {
         return;
@@ -3268,7 +3265,14 @@ pub fn toggle_fullscreen() {
     if ui.popout.borrow().is_none() {
         ui.theater.set(false);
     }
-    window.set_fullscreened(fullscreen);
+    if fullscreen {
+        let window = video_window(&ui);
+        ui.was_fullscreen.set(window.is_fullscreen());
+        ui.fullscreen.set(true);
+        window.set_fullscreened(true);
+    } else {
+        leave_fullscreen(&ui);
+    }
     apply_immersive();
     show_player_controls();
 }
@@ -3288,7 +3292,7 @@ pub fn toggle_theater() {
     }
 
     // Theater mode is the window, not the screen.
-    ui.window.set_fullscreened(false);
+    leave_fullscreen(&ui);
     ui.theater.set(true);
     apply_immersive();
     show_player_controls();
@@ -3321,9 +3325,7 @@ fn pop_out(ui: &crate::ui::Ui) {
     crate::log::info!("popping the player out");
     // A window of its own, free of this one's layout and fullscreen.
     ui.theater.set(false);
-    if ui.window.is_fullscreen() {
-        ui.window.set_fullscreened(false);
-    }
+    leave_fullscreen(ui);
 
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(
@@ -3358,6 +3360,8 @@ fn pop_out(ui: &crate::ui::Ui) {
 fn dock_player(ui: &crate::ui::Ui) -> Option<gtk::Window> {
     let window = ui.popout.borrow_mut().take()?;
     crate::log::info!("docking the player back");
+    // The fullscreen of the video was its window's, which is going away.
+    ui.fullscreen.set(false);
     // Take the video out of the window before it starts closing: a window that still had it
     // would unparent it from the queue sidebar afterwards.
     window.set_child(None::<&gtk::Widget>);
@@ -3378,16 +3382,21 @@ fn dock_player(ui: &crate::ui::Ui) -> Option<gtk::Window> {
 /// Back to a normal window, whatever mode the video was in. False when it was a normal one already.
 fn exit_immersive() -> bool {
     let ui = ui::get();
-    let window = video_window(&ui);
-    if !window.is_fullscreen() && !ui.theater.get() {
+    if !ui.fullscreen.get() && !ui.theater.get() {
         return false;
     }
 
     ui.theater.set(false);
-    // A fullscreen asked for just now may still be on its way.
-    window.set_fullscreened(false);
+    leave_fullscreen(&ui);
     apply_immersive();
     true
+}
+
+/// Takes the video out of fullscreen, keeping the window fullscreen if it was before the video.
+fn leave_fullscreen(ui: &crate::ui::Ui) {
+    if ui.fullscreen.replace(false) && !ui.was_fullscreen.get() {
+        video_window(ui).set_fullscreened(false);
+    }
 }
 
 /// Closes the list of shortcuts, or else leaves theater mode and fullscreen. False when there was
@@ -3405,9 +3414,7 @@ pub fn escape() -> bool {
 pub fn leave_theater() {
     let ui = ui::get();
     ui.theater.set(false);
-    if ui.window.is_fullscreen() {
-        ui.window.set_fullscreened(false);
-    }
+    leave_fullscreen(&ui);
     apply_immersive();
 }
 
@@ -3416,7 +3423,7 @@ pub fn leave_theater() {
 fn apply_immersive() {
     let ui = ui::get();
     let popped = ui.popout.borrow().is_some();
-    let fullscreen = video_window(&ui).is_fullscreen();
+    let fullscreen = ui.fullscreen.get();
     let theater = ui.theater.get() && !popped;
     // The video fills the window it is in, whichever that is.
     let filling = popped || theater || fullscreen;
@@ -3483,8 +3490,18 @@ fn apply_immersive() {
     ui.queue_scroll.set_visible(!immersive);
 }
 
-/// The window left or entered fullscreen on its own, for instance from the compositor.
+/// The window left or entered fullscreen, maybe on its own, for instance from the compositor.
 pub fn fullscreen_changed() {
+    let ui = ui::get();
+    let window = video_window(&ui);
+    if ui.popout.borrow().is_some() {
+        // A window with only the video in it is fullscreen for the video.
+        ui.fullscreen.set(window.is_fullscreen());
+    } else if !window.is_fullscreen() {
+        // The window leaving fullscreen takes the video out of it too, while the window entering
+        // it on its own leaves the video where it was.
+        ui.fullscreen.set(false);
+    }
     apply_immersive();
 }
 
