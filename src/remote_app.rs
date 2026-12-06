@@ -34,6 +34,9 @@ pub struct RemoteApp {
     allowed_search: u64,
 }
 
+/// How much the − and + buttons of the volume turn it down or up, from 0 to 1.
+const VOLUME_STEP: f64 = 0.01;
+
 /// A string for an expression.
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
@@ -172,6 +175,21 @@ impl RemoteApp {
                 .step(1.0)
                 .bind("volume")
                 .on_change(Handler::action("volume")),
+        );
+        out.element(ui::row("volume_steps").parent("player").justify("between"));
+        out.element(
+            ui::button("volume_down")
+                .parent("volume_steps")
+                .label("−")
+                .variant("plain")
+                .on_press(Handler::action("volume_down")),
+        );
+        out.element(
+            ui::button("volume_up")
+                .parent("volume_steps")
+                .label("+")
+                .variant("plain")
+                .on_press(Handler::action("volume_up")),
         );
         self.speed_select(out, status.speed);
         out.element(
@@ -359,6 +377,8 @@ impl RemoteApp {
                     remote::command(Command::Volume(volume / 100.0));
                 }
             }
+            "volume_down" => remote::command(Command::VolumeBy(-VOLUME_STEP)),
+            "volume_up" => remote::command(Command::VolumeBy(VOLUME_STEP)),
             "speed" => {
                 if let Some(speed) = action
                     .signal("speed")

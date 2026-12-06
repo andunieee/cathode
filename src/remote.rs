@@ -137,6 +137,8 @@ pub enum Command {
     },
     /// The volume from 0 to 1.
     Volume(f64),
+    /// Turns the volume up or down by this much, from -1 to 1.
+    VolumeBy(f64),
     Speed(f64),
     /// The height of the video, `0` being the best there is.
     Size(u32),
@@ -452,14 +454,7 @@ pub fn command(command: Command) {
 
 fn run(command: Command) {
     match command {
-        Command::Toggle => {
-            let player = &crate::ui::get().player;
-            if player.id().is_none() || player.is_paused() {
-                nav::remote_play();
-            } else {
-                nav::remote_pause();
-            }
-        }
+        Command::Toggle => nav::remote_toggle(),
         Command::Stop => nav::stop_player(),
         Command::Jump(id) => nav::queue_play(&id),
         Command::Add(id) => {
@@ -475,6 +470,7 @@ fn run(command: Command) {
         Command::Remove(id) => nav::remote_queue_remove(&id),
         Command::Shift(id, direction) => nav::remote_queue_shift(&id, direction),
         Command::Volume(volume) => nav::remote_volume(volume),
+        Command::VolumeBy(change) => nav::remote_volume_by(change),
         Command::Speed(speed) => nav::remote_speed(speed),
         Command::Size(height) => nav::set_size(height),
         Command::Caption(id) => nav::remote_caption(id),

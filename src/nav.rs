@@ -3673,6 +3673,10 @@ pub fn remote_volume(volume: f64) {
     ui::get().volume_scale.set_value(volume.clamp(0.0, 1.0));
 }
 
+pub fn remote_volume_by(change: f64) {
+    remote_volume(ui::get().volume_scale.value() + change);
+}
+
 pub fn remote_speed(speed: f64) {
     ui::select_speed(speed.clamp(ui::MIN_SPEED, ui::MAX_SPEED));
 }
@@ -3708,6 +3712,16 @@ pub fn remote_play() {
     });
     if let Some(entry) = entry {
         play(entry);
+    }
+}
+
+/// Pauses or resumes as the phone shows it: a video still downloading to start playing counts as
+/// playing, so it can be paused before it starts.
+pub fn remote_toggle() {
+    if is_paused() {
+        remote_play();
+    } else {
+        remote_pause();
     }
 }
 
