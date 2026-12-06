@@ -133,6 +133,142 @@ pub fn language(id: &str) -> Option<String> {
     with(|state| state.list.iter().find(|s| s.id == id)?.language.clone())
 }
 
+/// Adds the channels that are not already there, and returns them.
+pub fn subscribe_all(subscriptions: Vec<Subscription>) -> Result<Vec<Subscription>, String> {
+    with(|state| {
+        let added: Vec<Subscription> = subscriptions
+            .into_iter()
+            .filter(|s| !state.list.iter().any(|kept| kept.id == s.id))
+            .collect();
+        if !added.is_empty() {
+            state.list.extend(added.iter().cloned());
+            save(&state.list)?;
+        }
+        Ok(added)
+    })
+}
+
+/// Reads the YouTube channels of a file exported from elsewhere: the CSV of Google Takeout, the
+/// JSON of NewPipe or Invidious, the profiles of FreeTube (a JSON object per line) or a
+/// `subscriptions.json` of this app. Lines that are not JSON are taken as CSV rows, whose channel
+/// is the field with its id or URL and whose name is the first other field that is not a URL, so
+/// the header and the order of the columns don't matter. The name is empty for the channels that
+/// come without one, like the ones of Invidious, which has their ids only.
+pub fn parse_import(text: &str) -> Vec<Subscription> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut found = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => json_subscriptions(&value, &mut found),
+        Err(_) => {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                match serde_json::from_str::<serde_json::Value>(line) {
+                    Ok(value) => json_subscriptions(&value, &mut found),
+                    Err(_) => found.extend(csv_subscription(line)),
+                }
+            }
+        }
+    }
+    // The first of each channel is kept, with the name of a later one if it has none.
+    let mut unique: Vec<Subscription> = Vec::new();
+    for subscription in found {
+        match unique.iter_mut().find(|s| s.id == subscription.id) {
+            Some(kept) if kept.name.is_empty() => kept.name = subscription.name,
+            Some(_) => {}
+            None => unique.push(subscription),
+        }
+    }
+    unique
+}
+
+fn json_subscriptions(value: &serde_json::Value, found: &mut Vec<Subscription>) {
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(object) => match object.get("subscriptions") {
+            Some(serde_json::Value::Array(items)) => items,
+            _ => return,
+        },
+        _ => return,
+    };
+    for item in items {
+        // Invidious has the ids of the channels only.
+        if let Some(id) = item.as_str().and_then(channel_id) {
+            found.push(Subscription {
+                id,
+                name: String::new(),
+                language: None,
+            });
+            continue;
+        }
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| item.get(*key)?.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let id = field(&["id", "channel_id", "channelId", "url"]).and_then(channel_id);
+        let name = field(&["name", "title", "channel_name", "channelName", "author"]);
+        if let Some(id) = id {
+            found.push(Subscription {
+                id,
+                name: name.unwrap_or_default().to_string(),
+                language: field(&["language"]).map(str::to_string),
+            });
+        }
+    }
+}
+
+fn csv_subscription(line: &str) -> Option<Subscription> {
+    let fields = csv_fields(line);
+    let (index, id) = fields
+        .iter()
+        .enumerate()
+        .find_map(|(i, field)| Some((i, channel_id(field)?)))?;
+    let name = fields.iter().enumerate().find_map(|(i, field)| {
+        let field = field.trim();
+        (i != index && !field.is_empty() && !field.contains("://")).then_some(field)
+    });
+    Some(Subscription {
+        id,
+        name: name.unwrap_or_default().to_string(),
+        language: None,
+    })
+}
+
+/// The fields of a CSV row, which may be quoted, with `""` for a quote inside them.
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                fields.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields.push(String::new()),
+            c => fields.last_mut().unwrap().push(c),
+        }
+    }
+    fields
+}
+
+/// The id of a YouTube channel, as the app has it, from the id given as such or in the URL of
+/// the channel.
+fn channel_id(text: &str) -> Option<String> {
+    let text = crate::fetch::bare_id(text.trim());
+    let id = match text.split_once("/channel/") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next()?,
+        None => text,
+    };
+    let valid = id.len() == 24
+        && id.starts_with("UC")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    valid.then(|| crate::fetch::youtube_id(id))
+}
+
 /// Does nothing if the channel is already there.
 pub fn subscribe(subscription: Subscription) -> Result<(), String> {
     with(|state| {
@@ -208,4 +344,106 @@ pub fn feed() -> Vec<Entry> {
         entries.sort_by_key(|b| std::cmp::Reverse(b.published));
         entries
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
+    const TWO: &str = "UCbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// The ids as the app has them, without the prefix, to compare with the ones above.
+    fn ids_and_names(list: Vec<Subscription>) -> Vec<(String, String)> {
+        list.into_iter()
+            .map(|s| (crate::fetch::bare_id(&s.id).to_string(), s.name))
+            .collect()
+    }
+
+    fn expected(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn takeout_csv() {
+        let csv = format!(
+            "\u{feff}Channel Id,Channel Url,Channel Title\n\
+             {ONE},http://www.youtube.com/channel/{ONE},One\n\
+             {TWO},http://www.youtube.com/channel/{TWO},\"Two, \"\"the\"\" second\"\n\n"
+        );
+        assert_eq!(
+            ids_and_names(parse_import(&csv)),
+            expected(&[(ONE, "One"), (TWO, "Two, \"the\" second")])
+        );
+    }
+
+    #[test]
+    fn newpipe_json() {
+        let json = format!(
+            r#"{{"app_version":"0.27.0","subscriptions":[
+                {{"service_id":0,"url":"https://www.youtube.com/channel/{ONE}","name":"One"}},
+                {{"service_id":1,"url":"https://soundcloud.com/someone","name":"Elsewhere"}},
+                {{"service_id":0,"url":"https://www.youtube.com/channel/{ONE}","name":"Again"}}
+            ]}}"#
+        );
+        assert_eq!(
+            ids_and_names(parse_import(&json)),
+            expected(&[(ONE, "One")])
+        );
+    }
+
+    #[test]
+    fn freetube_profiles() {
+        let db = format!(
+            "{{\"name\":\"All Channels\",\"subscriptions\":[{{\"id\":\"{ONE}\",\"name\":\"One\"}},{{\"id\":\"{TWO}\",\"name\":\"Two\"}}],\"_id\":\"allChannels\"}}\n\
+             {{\"name\":\"Music\",\"subscriptions\":[{{\"id\":\"{TWO}\",\"name\":\"Two\"}}],\"_id\":\"music\"}}\n"
+        );
+        assert_eq!(
+            ids_and_names(parse_import(&db)),
+            expected(&[(ONE, "One"), (TWO, "Two")])
+        );
+    }
+
+    #[test]
+    fn invidious_json() {
+        let json = format!(
+            r#"{{"subscriptions":["{ONE}","{TWO}"],"watch_history":[],"preferences":{{}}}}"#
+        );
+        assert_eq!(
+            ids_and_names(parse_import(&json)),
+            expected(&[(ONE, ""), (TWO, "")])
+        );
+    }
+
+    #[test]
+    fn names_found_later() {
+        let lines = format!("{ONE}\nhttps://www.youtube.com/channel/{ONE},One\n{TWO}\n");
+        assert_eq!(
+            ids_and_names(parse_import(&lines)),
+            expected(&[(ONE, "One"), (TWO, "")])
+        );
+    }
+
+    #[test]
+    fn own_file() {
+        let file = File {
+            subscriptions: vec![Subscription {
+                id: crate::fetch::youtube_id(ONE),
+                name: "One".to_string(),
+                language: Some("it".to_string()),
+            }],
+        };
+        let json = serde_json::to_string(&file).unwrap();
+        assert_eq!(parse_import(&json), file.subscriptions);
+    }
+
+    #[test]
+    fn nothing_to_import() {
+        assert!(parse_import("").is_empty());
+        assert!(parse_import("just some text\nand more").is_empty());
+        assert!(parse_import(r#"{"subscriptions":["not a channel"]}"#).is_empty());
+    }
 }

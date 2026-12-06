@@ -262,6 +262,10 @@ struct State {
     /// any are there too, with an empty list.
     segments: HashMap<String, Vec<(f64, f64)>>,
     segment_lookups: HashSet<String>,
+    /// The channels imported without a name, subscribed to once it is found.
+    name_lookups: HashSet<String>,
+    /// How many of them were subscribed to and how many could not be, since the lookups started.
+    named: (usize, usize),
 
     /// Ids of the videos of the feed on screen, so it is only rebuilt when it changed.
     feed_ids: Vec<String>,
@@ -300,6 +304,8 @@ thread_local! {
         allowed_search: None,
         segments: HashMap::new(),
         segment_lookups: HashSet::new(),
+        name_lookups: HashSet::new(),
+        named: (0, 0),
         sidebar_widths: None,
         infos: HashMap::new(),
         info_lookups: HashSet::new(),
@@ -4376,11 +4382,174 @@ pub fn toggle_subscription() {
     }) {
         toast(&format!("Could not save the subscriptions: {error}"));
     }
-    // What is kept of the channel is in the feed right away.
-    subscriptions::set_latest(&id, channels::newest(&id));
-    request_videos(&id, &name);
+    subscribed(&id);
     refresh_subscriptions();
     update_subscribe_button();
+}
+
+/// Subscribes to the channels of a file exported from elsewhere (see `subscriptions::parse_import`).
+pub fn import_subscriptions() {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Subscriptions (CSV, JSON, FreeTube)"));
+    for pattern in ["*.csv", "*.json", "*.db"] {
+        filter.add_pattern(pattern);
+    }
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    filters.append(&all);
+    let dialog = gtk::FileDialog::builder()
+        .title("Import Subscriptions")
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&filter)
+        .build();
+    dialog.open(Some(&ui::get().window), gio::Cancellable::NONE, |result| {
+        // Closing the dialog is an error too, and nothing to complain about.
+        if let Some(path) = result.ok().and_then(|file| file.path()) {
+            import_subscriptions_from(&path);
+        }
+    });
+}
+
+fn import_subscriptions_from(path: &std::path::Path) {
+    let found = match std::fs::read(path) {
+        Ok(bytes) => subscriptions::parse_import(&String::from_utf8_lossy(&bytes)),
+        Err(error) => {
+            toast(&format!("Could not read the file: {error}"));
+            return;
+        }
+    };
+    if found.is_empty() {
+        toast("No YouTube channels found in the file");
+        return;
+    }
+    let total = found.len();
+    // The ones without a name are subscribed to once it is found.
+    let (named, unnamed): (Vec<_>, Vec<_>) = found.into_iter().partition(|s| !s.name.is_empty());
+    let lookups: Vec<String> = unnamed
+        .into_iter()
+        .map(|subscription| subscription.id)
+        .filter(|id| {
+            !subscriptions::is_subscribed(id) && with(|state| state.name_lookups.insert(id.clone()))
+        })
+        .collect();
+    let added = match subscriptions::subscribe_all(named) {
+        Ok(added) => added,
+        Err(error) => {
+            toast(&format!("Could not save the subscriptions: {error}"));
+            return;
+        }
+    };
+    crate::log::info!(
+        "imported {} of {total} subscriptions, looking up the names of {}",
+        added.len(),
+        lookups.len()
+    );
+    for subscription in &added {
+        subscribed(&subscription.id);
+    }
+    for id in &lookups {
+        send(Request::ChannelName { id: id.clone() });
+    }
+    if !added.is_empty() {
+        subscriptions_changed();
+    }
+
+    let already = total - added.len() - lookups.len();
+    let mut message = match (added.len(), lookups.len()) {
+        (0, 0) => {
+            toast("Already subscribed to all the channels in the file");
+            return;
+        }
+        (0, looking) => format!("Looking up the names of {}", channel_count(looking)),
+        (count, 0) => format!("Subscribed to {}", channel_count(count)),
+        (count, looking) => format!(
+            "Subscribed to {}, looking up the names of {looking} others",
+            channel_count(count)
+        ),
+    };
+    if already > 0 {
+        message.push_str(&format!(", {already} already were"));
+    }
+    toast(&message);
+}
+
+/// The name of a channel imported without one was found, or not.
+fn channel_named(id: String, result: Result<String, String>) {
+    if !with(|state| state.name_lookups.remove(&id)) {
+        return;
+    }
+    match result {
+        Ok(name) => match subscriptions::subscribe(Subscription {
+            id: id.clone(),
+            name,
+            language: None,
+        }) {
+            Ok(()) => {
+                with(|state| state.named.0 += 1);
+                subscribed(&id);
+                subscriptions_changed();
+            }
+            Err(error) => {
+                crate::log::warning!("Cannot save the subscriptions: {error}");
+                with(|state| state.named.1 += 1);
+            }
+        },
+        Err(error) => {
+            crate::log::warning!("Cannot find the name of {id}: {error}");
+            with(|state| state.named.1 += 1);
+        }
+    }
+
+    let done = with(|state| {
+        state
+            .name_lookups
+            .is_empty()
+            .then(|| std::mem::take(&mut state.named))
+    });
+    match done {
+        Some((count, 0)) => toast(&format!("Subscribed to {}", channel_count(count))),
+        Some((0, failed)) => toast(&format!(
+            "Could not find {} of the file",
+            channel_count(failed)
+        )),
+        Some((count, failed)) => toast(&format!(
+            "Subscribed to {}, could not find {failed} others",
+            channel_count(count)
+        )),
+        None => {}
+    }
+}
+
+/// Starts keeping up with a channel just subscribed to: what is kept of it is in the feed right
+/// away, and its new videos are asked for.
+fn subscribed(id: &str) {
+    subscriptions::set_latest(id, channels::newest(id));
+    let name = subscriptions::list()
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.name)
+        .unwrap_or_default();
+    request_videos(id, &name);
+}
+
+/// Shows the subscriptions again after some were added.
+fn subscriptions_changed() {
+    refresh_subscriptions();
+    update_subscribe_button();
+    if matches!(current(), Page::Home) {
+        show_feed();
+    }
+}
+
+fn channel_count(count: usize) -> String {
+    match count {
+        1 => "1 channel".to_string(),
+        count => format!("{count} channels"),
+    }
 }
 
 fn toggle_follow(hex: &str) {
@@ -5890,6 +6059,7 @@ pub fn handle(response: Response) {
             result,
             open: false,
         } => controls::resolved(result),
+        Response::ChannelNamed { id, result } => channel_named(id, result),
         Response::Resolved { result, open: true } => match result {
             Ok(Item::Channel(channel)) => open_channel(&channel.id, &channel.name),
             Ok(Item::Playlist(playlist)) => navigate(Page::Playlist {

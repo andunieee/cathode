@@ -319,6 +319,11 @@ pub enum Request {
         /// Whether to open what is found instead of adding it to the restricted mode.
         open: bool,
     },
+    /// Looks up the name of a YouTube channel known by its id only, like the subscriptions
+    /// imported from Invidious, as `Resolve` does for a link to it.
+    ChannelName {
+        id: String,
+    },
     /// The videos of a channel, for the subscriptions: all of them, or the ones uploaded from
     /// `after` on, in seconds since the epoch.
     Latest {
@@ -382,6 +387,7 @@ impl Request {
             Request::Avatar { id } => format!("avatar of {id}"),
             Request::ChannelAbout { id } => format!("about of {id}"),
             Request::Resolve { .. } => "resolve a link".to_string(),
+            Request::ChannelName { id } => format!("name of {id}"),
             Request::Latest {
                 channel_id, after, ..
             } => format!("videos of {channel_id} after {after:?}"),
@@ -410,6 +416,7 @@ impl Response {
                 format!("{} channels for {key}", channels.len())
             }
             Response::ChannelAbout { id, .. } => format!("about of {id} arrived"),
+            Response::ChannelNamed { id, result } => format!("name of {id}: {result:?}"),
             Response::ListingDone { key, error } => format!("listing {key} done, error: {error:?}"),
             Response::Info { key, result } => match result {
                 Ok(_) => format!("info {key} arrived"),
@@ -519,6 +526,10 @@ pub enum Response {
     Resolved {
         result: Result<Item, String>,
         open: bool,
+    },
+    ChannelNamed {
+        id: String,
+        result: Result<String, String>,
     },
     Suggested {
         id: String,
@@ -742,6 +753,20 @@ async fn run(
                         open,
                         result: resolve(input).await,
                     });
+                });
+            }
+            Request::ChannelName { id } => {
+                // An import can ask for hundreds of them.
+                let slots = info_slots.clone();
+                tokio::spawn(async move {
+                    let _slot = slots.acquire().await;
+                    let url = format!("https://www.youtube.com/channel/{}", bare_id(&id));
+                    let result = match resolve(Input::Channel(url)).await {
+                        Ok(Item::Channel(channel)) => Ok(channel.name),
+                        Ok(_) => Err("This channel could not be found".to_string()),
+                        Err(error) => Err(error),
+                    };
+                    on_response(Response::ChannelNamed { id, result });
                 });
             }
             Request::CheckCookies { browser } => {
