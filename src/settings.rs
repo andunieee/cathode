@@ -24,6 +24,24 @@ pub const BROWSERS: [&str; 10] = [
     "whale",
 ];
 
+/// Whether the app is light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    /// Follows the light or dark preference of the system.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// The styles on offer, in the order they are listed.
+pub const STYLES: [(Style, &str); 3] = [
+    (Style::System, "Follow system"),
+    (Style::Light, "Light"),
+    (Style::Dark, "Dark"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -67,6 +85,8 @@ pub struct Settings {
     /// Never looks up the language of channels, whose titles then come in the default language
     /// unless one was chosen for them.
     pub skip_channel_language: bool,
+    /// Whether the app is light, dark or follows the system.
+    pub style: Style,
 }
 
 impl Default for Settings {
@@ -90,6 +110,7 @@ impl Default for Settings {
             hide_shorts: false,
             language: "en".to_string(),
             skip_channel_language: false,
+            style: Style::System,
         }
     }
 }

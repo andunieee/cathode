@@ -9,7 +9,7 @@ use crate::fetch::Request;
 use crate::muted;
 use crate::nav;
 use crate::remote;
-use crate::settings::{self, BROWSERS, QUALITIES};
+use crate::settings::{self, BROWSERS, QUALITIES, STYLES, Style};
 use crate::social;
 
 struct CookiesRow {
@@ -162,8 +162,36 @@ fn toggle_row(
     row
 }
 
+/// Makes the app light, dark or follow the system, as the settings say.
+pub fn apply_style() {
+    adw::StyleManager::default().set_color_scheme(match settings::get().style {
+        Style::System => adw::ColorScheme::Default,
+        Style::Light => adw::ColorScheme::ForceLight,
+        Style::Dark => adw::ColorScheme::ForceDark,
+    });
+}
+
 fn general() -> adw::PreferencesPage {
     let current = settings::get();
+
+    let style = adw::ComboRow::builder()
+        .title("Style")
+        .cursor(&crate::ui::pointer())
+        .model(&gtk::StringList::new(&STYLES.map(|(_, label)| label)))
+        .selected(
+            STYLES
+                .iter()
+                .position(|(style, _)| *style == current.style)
+                .unwrap_or(0) as u32,
+        )
+        .build();
+    style.connect_selected_notify(|row| {
+        let style = STYLES[row.selected() as usize].0;
+        save(|s| s.style = style);
+        apply_style();
+    });
+    let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
+    appearance.add(&style);
 
     let quality = adw::ComboRow::builder()
         .title("Maximum quality")
@@ -395,6 +423,7 @@ fn general() -> adw::PreferencesPage {
     ));
 
     let page = adw::PreferencesPage::new();
+    page.add(&appearance);
     page.add(&languages);
     page.add(&downloads);
     page.add(&thumbnails);

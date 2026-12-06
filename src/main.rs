@@ -240,7 +240,10 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
-    app.connect_startup(|_| load_css());
+    app.connect_startup(|_| {
+        load_css();
+        preferences::apply_style();
+    });
 
     let started = Rc::new(Cell::new(false));
     let primary = Cell::new(Some(primary));
