@@ -24,7 +24,7 @@ thread_local! {
     static RESTRICTED_ROW: RefCell<Option<gtk::ListBoxRow>> = const { RefCell::new(None) };
     /// The Social page in the settings sidebar.
     static SOCIAL_ROW: RefCell<Option<gtk::ListBoxRow>> = const { RefCell::new(None) };
-    /// The groups of the Muted & Hidden page, with what is muted and hidden in them.
+    /// The groups of the Content page, with what is muted and hidden in them.
     static MUTED_CHANNELS: RefCell<Option<adw::PreferencesGroup>> = const { RefCell::new(None) };
     static HIDDEN_VIDEOS: RefCell<Option<adw::PreferencesGroup>> = const { RefCell::new(None) };
     /// The rows put in those groups, so they can be taken out again. A group is not a container
@@ -174,25 +174,6 @@ pub fn apply_style() {
 fn general() -> adw::PreferencesPage {
     let current = settings::get();
 
-    let style = adw::ComboRow::builder()
-        .title("Style")
-        .cursor(&crate::ui::pointer())
-        .model(&gtk::StringList::new(&STYLES.map(|(_, label)| label)))
-        .selected(
-            STYLES
-                .iter()
-                .position(|(style, _)| *style == current.style)
-                .unwrap_or(0) as u32,
-        )
-        .build();
-    style.connect_selected_notify(|row| {
-        let style = STYLES[row.selected() as usize].0;
-        save(|s| s.style = style);
-        apply_style();
-    });
-    let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
-    appearance.add(&style);
-
     let quality = adw::ComboRow::builder()
         .title("Maximum quality")
         .subtitle("The best video resolution to download")
@@ -239,69 +220,25 @@ fn general() -> adw::PreferencesPage {
         |text| save(|s| s.limit_rate = text),
     );
 
-    let language = entry_row(
-        "Default language",
-        "Like en or pt-BR. Empty for what YouTube gives by default",
-        &current.language,
-        |text| {
-            save(|s| s.language = text);
-            nav::default_language_changed();
-        },
-    );
-    let skip_channel_language = adw::SwitchRow::builder()
-        .title("Don't look up the language of channels")
-        .subtitle("Their titles come in the default language, unless one is chosen on their page")
-        .cursor(&crate::ui::pointer())
-        .active(current.skip_channel_language)
-        .build();
-    skip_channel_language.connect_active_notify(|row| {
-        let active = row.is_active();
-        save(|s| s.skip_channel_language = active);
-    });
-    let languages = adw::PreferencesGroup::builder().title("Language").build();
-    languages.add(&language);
-    languages.add(&skip_channel_language);
-
-    let middle_thumbnails = adw::SwitchRow::builder()
-        .title("Natural thumbnails extracted from the videos")
-        .cursor(&crate::ui::pointer())
-        .active(current.middle_thumbnails)
-        .build();
-    middle_thumbnails.connect_active_notify(|row| {
-        let active = row.is_active();
-        // Nothing to refresh when the switch is only being set up.
-        let changed = settings::get().middle_thumbnails != active;
-        save(|s| s.middle_thumbnails = active);
-        if changed {
-            nav::thumbnails_changed();
-        }
-    });
-
-    let hide_shorts = adw::SwitchRow::builder()
-        .title("Hide Shorts")
-        .cursor(&crate::ui::pointer())
-        .active(current.hide_shorts)
-        .build();
-    hide_shorts.connect_active_notify(|row| {
-        let active = row.is_active();
-        // Nothing to refresh when the switch is only being set up.
-        let changed = settings::get().hide_shorts != active;
-        save(|s| s.hide_shorts = active);
-        if changed {
-            nav::shorts_hidden_changed();
-        }
-    });
-
     let downloads = adw::PreferencesGroup::builder().title("Downloads").build();
     downloads.add(&quality);
     downloads.add(&sponsors);
     downloads.add(&rate);
 
-    let thumbnails = adw::PreferencesGroup::builder().title("Thumbnails").build();
-    thumbnails.add(&middle_thumbnails);
+    let import_button = gtk::Button::builder()
+        .label("Import")
+        .cursor(&crate::ui::pointer())
+        .valign(gtk::Align::Center)
+        .build();
+    import_button.connect_clicked(|_| nav::import_subscriptions());
+    let import_row = adw::ActionRow::builder()
+        .title("Import subscriptions")
+        .subtitle("From Google Takeout (CSV), NewPipe or Invidious (JSON) or FreeTube (.db)")
+        .build();
+    import_row.add_suffix(&import_button);
 
     let channels = adw::PreferencesGroup::builder().title("Channels").build();
-    channels.add(&hide_shorts);
+    channels.add(&import_row);
 
     let mut browsers = vec!["None"];
     browsers.extend(BROWSERS);
@@ -423,10 +360,7 @@ fn general() -> adw::PreferencesPage {
     ));
 
     let page = adw::PreferencesPage::new();
-    page.add(&appearance);
-    page.add(&languages);
     page.add(&downloads);
-    page.add(&thumbnails);
     page.add(&channels);
     page.add(&queue);
     page.add(&player_buttons);
@@ -803,8 +737,70 @@ pub fn refresh_muted() {
     });
 }
 
-/// The page with the channels muted and the videos hidden, and the way to undo each.
-fn muted_page() -> adw::PreferencesPage {
+/// The page with what is shown and how: the language, Shorts, thumbnails, and the channels muted
+/// and the videos hidden, with the way to undo each.
+fn content_page() -> adw::PreferencesPage {
+    let current = settings::get();
+
+    let language = entry_row(
+        "Default language",
+        "Like en or pt-BR. Empty for what YouTube gives by default",
+        &current.language,
+        |text| {
+            save(|s| s.language = text);
+            nav::default_language_changed();
+        },
+    );
+    let skip_channel_language = adw::SwitchRow::builder()
+        .title("Don't look up the language of channels")
+        .subtitle("Their titles come in the default language, unless one is chosen on their page")
+        .cursor(&crate::ui::pointer())
+        .active(current.skip_channel_language)
+        .build();
+    skip_channel_language.connect_active_notify(|row| {
+        let active = row.is_active();
+        save(|s| s.skip_channel_language = active);
+    });
+    let languages = adw::PreferencesGroup::builder().title("Language").build();
+    languages.add(&language);
+    languages.add(&skip_channel_language);
+
+    let hide_shorts = adw::SwitchRow::builder()
+        .title("Hide Shorts")
+        .cursor(&crate::ui::pointer())
+        .active(current.hide_shorts)
+        .build();
+    hide_shorts.connect_active_notify(|row| {
+        let active = row.is_active();
+        // Nothing to refresh when the switch is only being set up.
+        let changed = settings::get().hide_shorts != active;
+        save(|s| s.hide_shorts = active);
+        if changed {
+            nav::shorts_hidden_changed();
+        }
+    });
+
+    let shorts = adw::PreferencesGroup::new();
+    shorts.add(&hide_shorts);
+
+    let middle_thumbnails = adw::SwitchRow::builder()
+        .title("Natural thumbnails extracted from the videos")
+        .cursor(&crate::ui::pointer())
+        .active(current.middle_thumbnails)
+        .build();
+    middle_thumbnails.connect_active_notify(|row| {
+        let active = row.is_active();
+        // Nothing to refresh when the switch is only being set up.
+        let changed = settings::get().middle_thumbnails != active;
+        save(|s| s.middle_thumbnails = active);
+        if changed {
+            nav::thumbnails_changed();
+        }
+    });
+
+    let thumbnails = adw::PreferencesGroup::builder().title("Thumbnails").build();
+    thumbnails.add(&middle_thumbnails);
+
     let channels = adw::PreferencesGroup::builder()
         .title("Muted channels")
         .description("Their videos are left out of search results, recommendations, channel lists and the rest")
@@ -820,6 +816,9 @@ fn muted_page() -> adw::PreferencesPage {
     refresh_muted();
 
     let page = adw::PreferencesPage::new();
+    page.add(&shorts);
+    page.add(&languages);
+    page.add(&thumbnails);
     page.add(&channels);
     page.add(&videos);
     page
@@ -893,11 +892,44 @@ fn about() -> adw::PreferencesPage {
     page
 }
 
+/// The page with the choice of a light or dark app, or one that follows the system.
+fn theme_page() -> adw::PreferencesPage {
+    let current = settings::get().style;
+    let buttons = gtk::Box::builder()
+        .halign(gtk::Align::Center)
+        .css_classes(["linked"])
+        .build();
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (style, label) in STYLES {
+        let button = gtk::ToggleButton::builder()
+            .label(label)
+            .cursor(&crate::ui::pointer())
+            .active(style == current)
+            .build();
+        button.set_group(first.as_ref());
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                save(|s| s.style = style);
+                apply_style();
+            }
+        });
+        first.get_or_insert(button.clone());
+        buttons.append(&button);
+    }
+    let group = adw::PreferencesGroup::new();
+    group.add(&buttons);
+
+    let page = adw::PreferencesPage::new();
+    page.add(&group);
+    page
+}
+
 /// The page, with `parental` as the parental control one.
 pub fn build(parental: &impl IsA<gtk::Widget>) -> gtk::Box {
     let stack = gtk::Stack::new();
     stack.add_named(&general(), Some("general"));
-    stack.add_named(&muted_page(), Some("muted"));
+    stack.add_named(&theme_page(), Some("theme"));
+    stack.add_named(&content_page(), Some("content"));
     stack.add_named(parental, Some("parental"));
     stack.add_named(&remote_page(), Some("remote"));
     stack.add_named(&social_page(), Some("social"));
@@ -909,7 +941,8 @@ pub fn build(parental: &impl IsA<gtk::Widget>) -> gtk::Box {
         .build();
     for (name, title, icon) in [
         ("general", "General", "preferences-system-symbolic"),
-        ("muted", "Muted & Hidden", "view-conceal-symbolic"),
+        ("theme", "Theme", "preferences-desktop-appearance-symbolic"),
+        ("content", "Content", "view-conceal-symbolic"),
         ("parental", "Restricted Mode", "system-users-symbolic"),
         ("remote", "Remote Control", "phone-symbolic"),
         ("social", "Social", "system-users-symbolic"),

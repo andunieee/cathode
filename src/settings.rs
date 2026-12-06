@@ -37,9 +37,9 @@ pub enum Style {
 
 /// The styles on offer, in the order they are listed.
 pub const STYLES: [(Style, &str); 3] = [
-    (Style::System, "Follow system"),
-    (Style::Light, "Light"),
+    (Style::System, "System"),
     (Style::Dark, "Dark"),
+    (Style::Light, "Light"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1997,26 +1997,13 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["navigation-sidebar", "compact-sidebar"])
         .build();
-    let subs_import = gtk::Button::builder()
-        .cursor(&pointer())
-        .icon_name("document-open-symbolic")
-        .tooltip_text("Import subscriptions from a file")
-        .css_classes(["flat", "circular"])
+    let subs_heading = gtk::Label::builder()
+        .label("Subscriptions")
+        .xalign(0.0)
+        .margin_top(12)
+        .margin_start(12)
+        .css_classes(["heading"])
         .build();
-    subs_import.connect_clicked(|_| nav::import_subscriptions());
-    let subs_heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    subs_heading.set_margin_top(12);
-    subs_heading.set_margin_start(12);
-    subs_heading.set_margin_end(6);
-    subs_heading.append(
-        &gtk::Label::builder()
-            .label("Subscriptions")
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["heading"])
-            .build(),
-    );
-    subs_heading.append(&subs_import);
     let following_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["navigation-sidebar", "compact-sidebar"])

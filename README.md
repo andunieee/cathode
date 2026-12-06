@@ -15,7 +15,7 @@ Cathode is a YouTube client for the desktop. Search for a video, hit play, and w
 - Sort by relevance or date, and filter the results
 - Paste a YouTube link to open the video directly, or a YouTube channel or playlist link
 - Right-click a video in any list to play it, queue it, mark it as watched or not, see related videos, save it or allow it in restricted mode
-- Mute a channel or hide a video from the right-click menu, or from the channel and video pages, to leave it out of search results, recommendations and the other lists; manage them in Settings → Muted & Hidden
+- Mute a channel or hide a video from the right-click menu, or from the channel and video pages, to leave it out of search results, recommendations and the other lists; manage them in Settings → Content
 
 ## Video pages
 ![A video page](assets/video.jpg)
@@ -64,7 +64,7 @@ Cathode is a YouTube client for the desktop. Search for a video, hit play, and w
 ![The library sidebar](assets/library.jpg)
 
 - Subscribe to channels without an account, and see their latest videos on the home page
-- Import subscriptions from Google Takeout (CSV), NewPipe or Invidious (JSON) or FreeTube (.db) with the button next to Subscriptions in the sidebar
+- Import subscriptions from Google Takeout (CSV), NewPipe or Invidious (JSON) or FreeTube (.db) in the Channels section of the settings
 - A Suggestions tab on the home page, refreshed every twelve hours from what YouTube suggests next to random picks of your recent history and your subscriptions, which you can dismiss one by one
 - Keep videos you like in collections, or import a folder of videos you already have
 
