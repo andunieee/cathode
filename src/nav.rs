@@ -246,8 +246,6 @@ struct State {
     start_paused: Option<String>,
     /// Videos to save to a collection (the name) once they are downloaded.
     pending_saves: HashMap<String, String>,
-    /// Files opened from the command line.
-    local_files: HashMap<String, PathBuf>,
     /// Chapter picked for a video that is still loading: where to seek to once it plays.
     pending_seek: Option<(String, f64)>,
     /// Where each video was left, by YouTube id, whatever file it was played from.
@@ -333,7 +331,6 @@ thread_local! {
         awaiting_play: None,
         start_paused: None,
         pending_saves: HashMap::new(),
-        local_files: HashMap::new(),
         feed_ids: Vec::new(),
         suggestion_ids: Vec::new(),
         recommendation_ids: Vec::new(),
@@ -1014,10 +1011,13 @@ fn play_chapter_of(entry: Entry, index: usize) {
     }
 }
 
-/// The file of a video that is on disk: opened from the command line, cached or in a collection.
+/// The file of a video that is on disk: a file played directly (its id is the path), cached or
+/// in a collection.
 fn local_path(id: &str) -> Option<PathBuf> {
-    with(|state| state.local_files.get(id).cloned())
-        .or_else(|| cache::find_size(id, wanted_size(id)))
+    if let Some(path) = id.strip_prefix(collections::LOCAL_PREFIX) {
+        return Some(PathBuf::from(path)).filter(|path| path.exists());
+    }
+    cache::find_size(id, wanted_size(id))
         .or_else(|| cache::find(id))
         .or_else(|| collections::find(id))
 }
@@ -2255,11 +2255,8 @@ pub fn open_file(path: PathBuf) {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let id = format!("file:{}", path.display());
-
-    with(|state| state.local_files.insert(id.clone(), path));
     play(Entry {
-        id,
+        id: format!("{}{}", collections::LOCAL_PREFIX, path.display()),
         url: String::new(),
         title: name,
         channel: String::new(),
@@ -2598,6 +2595,13 @@ fn show_player(entry: &Entry) {
 
     match local_path(&entry.id) {
         Some(path) => start_playback(entry, &path),
+        // A file with nothing to download it from: it was moved or deleted.
+        None if entry.url.is_empty() => {
+            remember_position();
+            ui.player.stop();
+            ui.player_status.set_text("The file is no longer there");
+            ui.player_status.set_visible(true);
+        }
         None => {
             // Black screen rather than the previous video, paused, while this one downloads.
             remember_position();
@@ -4083,7 +4087,8 @@ fn pump_queue() {
         };
 
         let entry = with(|state| state.queue[index].entry.clone());
-        if local_path(&entry.id).is_some() {
+        // A file that is gone is left to the player to report.
+        if local_path(&entry.id).is_some() || entry.url.is_empty() {
             with(|state| state.queue[index].state = QueueState::Ready);
             continue;
         }
