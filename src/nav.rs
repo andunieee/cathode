@@ -193,6 +193,12 @@ struct State {
     /// fetched, so going to another page doesn't wait on yt-dlp again.
     listings: HashMap<String, Rc<RefCell<Listing>>>,
     infos: HashMap<String, VideoInfo>,
+    /// The channels a video is credited to, looked up when a listing only gave their names.
+    credited_channels: HashMap<String, Vec<ChannelRef>>,
+    /// The videos whose credited channels are being looked up.
+    credited_lookups: HashSet<String>,
+    /// Links to credited channels waiting for their ids, as the video and the channel's name.
+    pending_credits: Vec<(String, String)>,
     /// The channel that isn't subscribed to whose videos its page asked for, which are no longer
     /// wanted once the page is left.
     channel_request: Option<String>,
@@ -306,6 +312,9 @@ thread_local! {
         named: (0, 0),
         sidebar_widths: None,
         infos: HashMap::new(),
+        credited_channels: HashMap::new(),
+        credited_lookups: HashSet::new(),
+        pending_credits: Vec::new(),
         info_lookups: HashSet::new(),
         thumbnails: [HashMap::new(), HashMap::new()],
         thumbnails_requested: HashSet::new(),
@@ -765,11 +774,16 @@ fn show_video(entry: &Entry) {
     // A file has no page on YouTube.
     ui.video_link
         .set(Some(entry.url.as_str()).filter(|url| !url.is_empty()));
-    let (channel_id, channel) = channel_of(entry);
-    ui.video_channel.set_label(&channel);
-    ui.video_channel.set_visible(!channel_id.is_empty());
-    ui.video_channel
-        .set_sensitive(!profile::restricted() || profile::allows_channel(&channel_id));
+    // Listings that don't say which channels a video is credited to take it from its details.
+    let channels = if !entry.channels.is_empty() {
+        entry
+    } else {
+        info.as_ref()
+            .map(|info| &info.entry)
+            .filter(|info| !info.credited_channels().is_empty())
+            .unwrap_or(entry)
+    };
+    ui.video_channel.set(channels);
 
     let mut meta = Vec::new();
     if history::is_watched(&entry.id) {
@@ -840,21 +854,6 @@ fn show_video(entry: &Entry) {
         } else {
             1.0
         });
-}
-
-/// The channel of a video, from its details when the entry does not know it (cached files,
-/// some listings).
-fn channel_of(entry: &Entry) -> (String, String) {
-    if !entry.channel_id.is_empty() {
-        return (entry.channel_id.clone(), entry.channel.clone());
-    }
-    with(|state| {
-        state
-            .infos
-            .get(&Page::Video(entry.clone()).key())
-            .map(|info| (info.entry.channel_id.clone(), info.entry.channel.clone()))
-            .unwrap_or_default()
-    })
 }
 
 fn clear_rows(list: &gtk::ListBox) {
@@ -1853,6 +1852,7 @@ pub fn search(query: &str, sort: SearchSort, filter: SearchFilter) {
             title: String::new(),
             channel: String::new(),
             channel_id: String::new(),
+            channels: Vec::new(),
             duration: None,
             views: None,
             published: None,
@@ -1864,6 +1864,7 @@ pub fn search(query: &str, sort: SearchSort, filter: SearchFilter) {
             title: String::new(),
             channel: String::new(),
             channel_id: String::new(),
+            channels: Vec::new(),
             duration: None,
             views: None,
             published: None,
@@ -2086,10 +2087,47 @@ pub fn open_channel(id: &str, name: &str) {
     }
 }
 
-pub fn open_current_channel() {
-    if let Page::Video(entry) = current() {
-        let (id, name) = channel_of(&entry);
-        open_channel(&id, &name);
+/// Opens one of the channels a video is credited to. Listings give the names of the collaborators
+/// but only the id of the video's own channel, so the others' ids are looked up first.
+pub fn open_credited_channel(video_id: &str, credit: &ChannelRef) {
+    if !credit.id.is_empty() {
+        open_channel(&credit.id, &credit.name);
+        return;
+    }
+
+    let known = with(|state| {
+        state
+            .credited_channels
+            .get(video_id)?
+            .iter()
+            .find(|channel| channel.name == credit.name)
+            .cloned()
+    });
+    if let Some(channel) = known {
+        open_channel(&channel.id, &channel.name);
+        return;
+    }
+    if with(|state| state.credited_channels.contains_key(video_id)) {
+        toast("Could not find that channel");
+        return;
+    }
+
+    let start = with(|state| {
+        if !state
+            .pending_credits
+            .iter()
+            .any(|(id, name)| id == video_id && name == &credit.name)
+        {
+            state
+                .pending_credits
+                .push((video_id.to_string(), credit.name.clone()));
+        }
+        state.credited_lookups.insert(video_id.to_string())
+    });
+    if start {
+        send(Request::CreditedChannels {
+            id: video_id.to_string(),
+        });
     }
 }
 
@@ -2225,6 +2263,7 @@ pub fn open_link(link: &str) {
                 title: String::new(),
                 channel: String::new(),
                 channel_id: String::new(),
+                channels: Vec::new(),
                 duration: None,
                 views: None,
                 published: None,
@@ -2261,6 +2300,7 @@ pub fn open_file(path: PathBuf) {
         title: name,
         channel: String::new(),
         channel_id: String::new(),
+        channels: Vec::new(),
         duration: None,
         views: None,
         published: None,
@@ -6096,6 +6136,39 @@ pub fn handle(response: Response) {
             open: false,
         } => controls::resolved(result),
         Response::ChannelNamed { id, result } => channel_named(id, result),
+        Response::CreditedChannels { id, result } => {
+            with(|state| state.credited_lookups.remove(&id));
+            let channels = match result {
+                Ok(channels) => channels,
+                Err(error) => {
+                    crate::log::warning!("Cannot get the channels credited to {id}: {error}");
+                    Vec::new()
+                }
+            };
+            let waiting: Vec<String> = with(|state| {
+                state.credited_channels.insert(id.clone(), channels.clone());
+                let mut waiting = Vec::new();
+                state.pending_credits.retain(|(video, name)| {
+                    if video == &id {
+                        waiting.push(name.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                waiting
+            });
+            let mut missing = false;
+            for name in waiting {
+                match channels.iter().find(|channel| channel.name == name) {
+                    Some(channel) => open_channel(&channel.id, &channel.name),
+                    None => missing = true,
+                }
+            }
+            if missing {
+                toast("Could not find that channel");
+            }
+        }
         Response::Resolved { result, open: true } => match result {
             Ok(Item::Channel(channel)) => open_channel(&channel.id, &channel.name),
             Ok(Item::Playlist(playlist)) => navigate(Page::Playlist {

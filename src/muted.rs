@@ -139,6 +139,7 @@ mod tests {
             title: String::new(),
             channel: String::new(),
             channel_id: channel_id.to_string(),
+            channels: Vec::new(),
             duration: None,
             views: None,
             published: None,

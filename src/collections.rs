@@ -269,6 +269,7 @@ pub fn local_entry(path: &Path) -> Entry {
             .unwrap_or_default(),
         channel: String::new(),
         channel_id: String::new(),
+        channels: Vec::new(),
         duration: None,
         views: None,
         published: None,

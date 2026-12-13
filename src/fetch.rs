@@ -156,6 +156,10 @@ pub struct Entry {
     pub title: String,
     pub channel: String,
     pub channel_id: String,
+    /// The channels credited for the video when YouTube credits more than one, like the
+    /// collaborators of a video. Empty for videos with a single channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelRef>,
     pub duration: Option<f64>,
     pub views: Option<u64>,
     /// When it was uploaded, in seconds since the epoch. Listings only know it approximately.
@@ -167,6 +171,21 @@ impl Entry {
     /// Whether the video is a YouTube Short, which its address tells.
     pub fn is_short(&self) -> bool {
         self.url.contains("/shorts/")
+    }
+
+    /// The channels to show for the video: the ones it is credited to when they are known, or
+    /// its channel otherwise.
+    pub fn credited_channels(&self) -> Vec<ChannelRef> {
+        if !self.channels.is_empty() {
+            self.channels.clone()
+        } else if !self.channel.is_empty() {
+            vec![ChannelRef {
+                id: self.channel_id.clone(),
+                name: self.channel.clone(),
+            }]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -324,6 +343,11 @@ pub enum Request {
     ChannelName {
         id: String,
     },
+    /// Looks up the channels a video is credited to, with their ids, when a listing only gave
+    /// some of them.
+    CreditedChannels {
+        id: String,
+    },
     /// The videos of a channel, for the subscriptions: all of them, or the ones uploaded from
     /// `after` on, in seconds since the epoch.
     Latest {
@@ -388,6 +412,7 @@ impl Request {
             Request::ChannelAbout { id } => format!("about of {id}"),
             Request::Resolve { .. } => "resolve a link".to_string(),
             Request::ChannelName { id } => format!("name of {id}"),
+            Request::CreditedChannels { id } => format!("channels credited to {id}"),
             Request::Latest {
                 channel_id, after, ..
             } => format!("videos of {channel_id} after {after:?}"),
@@ -417,6 +442,9 @@ impl Response {
             }
             Response::ChannelAbout { id, .. } => format!("about of {id} arrived"),
             Response::ChannelNamed { id, result } => format!("name of {id}: {result:?}"),
+            Response::CreditedChannels { id, result } => {
+                format!("channels credited to {id}: {result:?}")
+            }
             Response::ListingDone { key, error } => format!("listing {key} done, error: {error:?}"),
             Response::Info { key, result } => match result {
                 Ok(_) => format!("info {key} arrived"),
@@ -530,6 +558,10 @@ pub enum Response {
     ChannelNamed {
         id: String,
         result: Result<String, String>,
+    },
+    CreditedChannels {
+        id: String,
+        result: Result<Vec<ChannelRef>, String>,
     },
     Suggested {
         id: String,
@@ -767,6 +799,12 @@ async fn run(
                         Err(error) => Err(error),
                     };
                     on_response(Response::ChannelNamed { id, result });
+                });
+            }
+            Request::CreditedChannels { id } => {
+                tokio::spawn(async move {
+                    let result = collaborators(&id).await;
+                    on_response(Response::CreditedChannels { id, result });
                 });
             }
             Request::CheckCookies { browser } => {
@@ -1098,12 +1136,9 @@ async fn newer(
 
 const NO_SUGGESTIONS: &str = "YouTube returned no suggestions";
 
-/// Asks YouTube's `next` endpoint, the one the watch page uses, for the videos suggested next
-/// to this one. yt-dlp doesn't expose them.
-async fn related(id: &str) -> Result<Vec<Entry>, String> {
-    if id.starts_with(RUMBLE_PREFIX) {
-        return Ok(Vec::new());
-    }
+/// Asks YouTube's `next` endpoint, the one the watch page uses, for what the page of a video
+/// holds beyond what yt-dlp gives, like the videos suggested next to it and its collaborators.
+async fn next_page(id: &str) -> Result<Value, String> {
     let body = serde_json::json!({
         "context": {
             "client": {
@@ -1129,7 +1164,15 @@ async fn related(id: &str) -> Result<Vec<Entry>, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let response: Value = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&response).map_err(|e| e.to_string())
+}
+
+/// The videos suggested next to this one. yt-dlp doesn't expose them.
+async fn related(id: &str) -> Result<Vec<Entry>, String> {
+    if id.starts_with(RUMBLE_PREFIX) {
+        return Ok(Vec::new());
+    }
+    let response = next_page(id).await?;
 
     let mut entries = Vec::new();
     collect_lockups(&response, id, &mut entries);
@@ -1137,6 +1180,42 @@ async fn related(id: &str) -> Result<Vec<Entry>, String> {
         Err(NO_SUGGESTIONS.to_string())
     } else {
         Ok(entries)
+    }
+}
+
+/// The channels a video is credited to, from the dialog of its collaborators, which has their
+/// ids. Listings give their names but only the id of the channel of the video.
+async fn collaborators(id: &str) -> Result<Vec<ChannelRef>, String> {
+    if id.starts_with(RUMBLE_PREFIX) {
+        return Ok(Vec::new());
+    }
+    let response = next_page(id).await?;
+    let Some(owner) = find_key(&response, "videoOwnerRenderer") else {
+        return Ok(Vec::new());
+    };
+
+    let mut channels = Vec::new();
+    for run in owner["attributedTitle"]["commandRuns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        channels.extend(dialog_channels(
+            &run["onTap"]["innertubeCommand"]["showDialogCommand"],
+        ));
+    }
+    channels.dedup_by(|a, b| a.id == b.id && a.name == b.name);
+    Ok(channels)
+}
+
+/// The first value under a key, wherever it is.
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(object) => object
+            .get(key)
+            .or_else(|| object.values().find_map(|value| find_key(value, key))),
+        Value::Array(array) => array.iter().find_map(|value| find_key(value, key)),
+        _ => None,
     }
 }
 
@@ -1161,6 +1240,46 @@ fn collect_lockups(value: &Value, current: &str, entries: &mut Vec<Entry>) {
         }
         _ => (),
     }
+}
+
+/// The channels listed in the dialog of the collaborators of a video, with their ids.
+fn dialog_channels(dialog: &Value) -> Vec<ChannelRef> {
+    let Some(items) =
+        dialog["panelLoadingStrategy"]["inlineContent"]["dialogViewModel"]["customContent"]
+            ["listViewModel"]["listItems"]
+            .as_array()
+    else {
+        return Vec::new();
+    };
+    let mut channels: Vec<ChannelRef> = Vec::new();
+    for item in items {
+        let item = &item["listItemViewModel"];
+        let name = string(&item["title"], "content").unwrap_or_default();
+        if name.is_empty() || channels.iter().any(|known| known.name == name) {
+            continue;
+        }
+        let id = item["title"]["commandRuns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|run| run["onTap"]["innertubeCommand"]["browseEndpoint"]["browseId"].as_str())
+            .or_else(|| {
+                item["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]
+                    ["browseEndpoint"]["browseId"]
+                    .as_str()
+            })
+            .map(youtube_id)
+            .unwrap_or_default();
+        channels.push(ChannelRef { id, name });
+    }
+    channels
+}
+
+/// The channels a suggested video is credited to, when YouTube shows more than one.
+fn lockup_channels(lockup: &Value) -> Vec<ChannelRef> {
+    let dialog = &lockup["metadata"]["lockupMetadataViewModel"]["image"]["avatarStackViewModel"]["rendererContext"]
+        ["commandContext"]["onTap"]["innertubeCommand"]["showDialogCommand"];
+    dialog_channels(dialog)
 }
 
 /// Parses a suggested video. Playlists, mixes and the like are left out.
@@ -1207,17 +1326,20 @@ fn parse_lockup(lockup: &Value) -> Option<Entry> {
             .unwrap_or_default();
 
     let stats = rows.iter().find(|row| row.len() == 2);
+    let channel = rows
+        .first()
+        .and_then(|row| row.first())
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    let channel_id = youtube_id(channel_id);
 
     Some(Entry {
         url: format!("https://www.youtube.com/watch?v={id}"),
         id: youtube_id(&id),
         title: string(&metadata["title"], "content")?,
-        channel: rows
-            .first()
-            .and_then(|row| row.first())
-            .map(|name| name.to_string())
-            .unwrap_or_default(),
-        channel_id: youtube_id(channel_id),
+        channel,
+        channel_id,
+        channels: lockup_channels(lockup),
         duration: Some(duration),
         views: stats.and_then(|stats| parse_count(stats[0])),
         published: stats.and_then(|stats| parse_ago(stats[1])),
@@ -1474,6 +1596,56 @@ fn parse_channel(entry: &Value) -> Option<ChannelRef> {
     })
 }
 
+/// The names of the channels a listing credits a video to, which yt-dlp gives for videos with
+/// collaborators. Empty for videos with a single channel.
+fn creators(entry: &Value) -> Vec<String> {
+    entry["creators"]
+        .as_array()
+        .map(|creators| {
+            creators
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pairs the names of the creators with the id of the channel they are, which only the first one
+/// is known from a listing, or with none for the others.
+fn credited_channels(creators: Vec<String>, channel: &str, channel_id: &str) -> Vec<ChannelRef> {
+    if creators.is_empty() {
+        return Vec::new();
+    }
+    let mut channels: Vec<ChannelRef> = Vec::new();
+    for name in creators {
+        if channels.iter().any(|known| known.name == name) {
+            continue;
+        }
+        let id = if name == channel {
+            channel_id.to_string()
+        } else {
+            String::new()
+        };
+        channels.push(ChannelRef { id, name });
+    }
+    // The channel of the video comes first, even if yt-dlp did not list it among the creators.
+    if let Some(index) = channels.iter().position(|known| known.name == channel) {
+        channels.rotate_left(index);
+    } else if !channel.is_empty() {
+        channels.insert(
+            0,
+            ChannelRef {
+                id: channel_id.to_string(),
+                name: channel.to_string(),
+            },
+        );
+    }
+    channels
+}
+
 /// Parses a Rumble video of a listing, whose entries can lack a duration and the channel.
 fn parse_rumble_entry(entry: &Value, id: String, url: String) -> Option<Entry> {
     Some(Entry {
@@ -1490,6 +1662,7 @@ fn parse_rumble_entry(entry: &Value, id: String, url: String) -> Option<Entry> {
             .and_then(|url| rumble_channel_of_link(&url))
             .map(|path| rumble_id(&path))
             .unwrap_or_default(),
+        channels: Vec::new(),
         duration: entry["duration"].as_f64(),
         views: entry["view_count"].as_u64(),
         published: entry["timestamp"].as_i64(),
@@ -1520,20 +1693,23 @@ fn parse_entry(entry: &Value) -> Option<Entry> {
     let duration = entry["duration"].as_f64()?;
 
     // Entries of a channel's own tabs don't repeat which channel they belong to.
+    let channel = string(entry, "channel")
+        .or_else(|| string(entry, "uploader"))
+        .or_else(|| string(entry, "playlist_channel"))
+        .or_else(|| string(entry, "playlist_uploader"))
+        .unwrap_or_default();
+    let channel_id = youtube_id(
+        &string(entry, "channel_id")
+            .or_else(|| string(entry, "playlist_channel_id"))
+            .unwrap_or_default(),
+    );
     Some(Entry {
         id: youtube_id(&string(entry, "id")?),
         url,
         title: string(entry, "title")?,
-        channel: string(entry, "channel")
-            .or_else(|| string(entry, "uploader"))
-            .or_else(|| string(entry, "playlist_channel"))
-            .or_else(|| string(entry, "playlist_uploader"))
-            .unwrap_or_default(),
-        channel_id: youtube_id(
-            &string(entry, "channel_id")
-                .or_else(|| string(entry, "playlist_channel_id"))
-                .unwrap_or_default(),
-        ),
+        channels: credited_channels(creators(entry), &channel, &channel_id),
+        channel,
+        channel_id,
         duration: Some(duration),
         views: entry["view_count"].as_u64(),
         published: entry["timestamp"].as_i64(),
@@ -1672,22 +1848,25 @@ async fn info(url: &str) -> Result<VideoInfo, String> {
         .get_or_insert_with(HashMap::new)
         .insert(bare_id(&id).to_string(), CaptionSource::parse(&video));
 
+    let channel = string(&video, "channel")
+        .or_else(|| string(&video, "uploader"))
+        .unwrap_or_default();
+    let channel_id = if rumble {
+        string(&video, "channel_url")
+            .and_then(|url| rumble_channel_of_link(&url))
+            .map(|path| rumble_id(&path))
+            .unwrap_or_default()
+    } else {
+        youtube_id(&string(&video, "channel_id").unwrap_or_default())
+    };
     Ok(VideoInfo {
         entry: Entry {
             id,
             url: string(&video, "webpage_url").unwrap_or_else(|| url.to_string()),
             title: string(&video, "title").unwrap_or_default(),
-            channel: string(&video, "channel")
-                .or_else(|| string(&video, "uploader"))
-                .unwrap_or_default(),
-            channel_id: if rumble {
-                string(&video, "channel_url")
-                    .and_then(|url| rumble_channel_of_link(&url))
-                    .map(|path| rumble_id(&path))
-                    .unwrap_or_default()
-            } else {
-                youtube_id(&string(&video, "channel_id").unwrap_or_default())
-            },
+            channels: credited_channels(creators(&video), &channel, &channel_id),
+            channel,
+            channel_id,
             duration: video["duration"].as_f64(),
             views: video["view_count"].as_u64(),
             published: video["timestamp"].as_i64(),
@@ -2321,7 +2500,7 @@ mod link_tests {
 
 #[cfg(test)]
 mod entry_tests {
-    use super::Entry;
+    use super::*;
 
     fn entry(url: &str) -> Entry {
         serde_json::from_value(serde_json::json!({
@@ -2339,6 +2518,124 @@ mod entry_tests {
         assert!(entry("https://www.youtube.com/shorts/dQw4w9WgXcQ").is_short());
         assert!(!entry("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_short());
         assert!(!entry("https://rumble.com/v5abcde-some-title.html").is_short());
+    }
+
+    #[test]
+    fn collaborators_are_credited_channels() {
+        let video = parse_entry(&serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "title": "Some video",
+            "channel": "Bob",
+            "channel_id": "UCBob",
+            "creators": ["Bob", "Jane"],
+            "duration": 60,
+        }))
+        .unwrap();
+        assert_eq!(
+            video.channels,
+            [
+                ChannelRef {
+                    id: "yt:UCBob".to_string(),
+                    name: "Bob".to_string(),
+                },
+                ChannelRef {
+                    id: String::new(),
+                    name: "Jane".to_string(),
+                },
+            ]
+        );
+        assert_eq!(video.credited_channels(), video.channels);
+
+        // Videos with a single channel keep none, their channel is enough.
+        let single = parse_entry(&serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "title": "Some video",
+            "channel": "Bob",
+            "channel_id": "UCBob",
+            "duration": 60,
+        }))
+        .unwrap();
+        assert!(single.channels.is_empty());
+
+        // The channel of the video is the first one to show, whatever the order of the creators.
+        assert_eq!(
+            credited_channels(
+                vec!["Jane".to_string(), "Bob".to_string()],
+                "Bob",
+                "yt:UCBob"
+            ),
+            [
+                ChannelRef {
+                    id: "yt:UCBob".to_string(),
+                    name: "Bob".to_string(),
+                },
+                ChannelRef {
+                    id: String::new(),
+                    name: "Jane".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collaborators_have_their_ids_in_the_dialog() {
+        let dialog = serde_json::json!({
+            "panelLoadingStrategy": {
+                "inlineContent": {
+                    "dialogViewModel": {
+                        "customContent": {
+                            "listViewModel": {
+                                "listItems": [
+                                    {
+                                        "listItemViewModel": {
+                                            "title": {
+                                                "content": "Bob",
+                                                "commandRuns": [{
+                                                    "onTap": {
+                                                        "innertubeCommand": {
+                                                            "browseEndpoint": {"browseId": "UCBob"}
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "listItemViewModel": {
+                                            "title": {"content": "Jane"},
+                                            "rendererContext": {
+                                                "commandContext": {
+                                                    "onTap": {
+                                                        "innertubeCommand": {
+                                                            "browseEndpoint": {"browseId": "UCJane"}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            dialog_channels(&dialog),
+            [
+                ChannelRef {
+                    id: "yt:UCBob".to_string(),
+                    name: "Bob".to_string(),
+                },
+                ChannelRef {
+                    id: "yt:UCJane".to_string(),
+                    name: "Jane".to_string(),
+                },
+            ]
+        );
     }
 }
 

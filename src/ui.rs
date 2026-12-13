@@ -94,7 +94,7 @@ pub struct Ui {
 
     pub video_picture: gtk::Picture,
     pub video_title: gtk::Label,
-    pub video_channel: gtk::LinkButton,
+    pub video_channel: ChannelLinks,
     pub video_meta: gtk::Label,
     pub video_link: LinkRow,
     pub video_description: gtk::Label,
@@ -375,6 +375,65 @@ impl LinkRow {
     }
 }
 
+/// The channels a video is credited to, each linking to its own page.
+pub struct ChannelLinks {
+    pub label: gtk::Label,
+    channels: Rc<RefCell<Vec<crate::profile::ChannelRef>>>,
+    video_id: Rc<RefCell<String>>,
+}
+
+impl ChannelLinks {
+    fn new() -> Self {
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .build();
+        let channels: Rc<RefCell<Vec<crate::profile::ChannelRef>>> = Rc::default();
+        let video_id: Rc<RefCell<String>> = Rc::default();
+        label.connect_activate_link({
+            let channels = channels.clone();
+            let video_id = video_id.clone();
+            move |_, uri| {
+                if let Some(index) = uri
+                    .strip_prefix("channel:")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    && let Some(channel) = channels.borrow().get(index)
+                {
+                    nav::open_credited_channel(&video_id.borrow(), channel);
+                }
+                glib::Propagation::Stop
+            }
+        });
+        Self {
+            label,
+            channels,
+            video_id,
+        }
+    }
+
+    /// Shows the channels of the video. In the restricted mode, the ones that are not allowed are
+    /// shown as plain text, as they can't be opened.
+    pub fn set(&self, entry: &Entry) {
+        *self.video_id.borrow_mut() = entry.id.clone();
+        let channels = entry.credited_channels();
+        let links: Vec<String> = channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                let name = glib::markup_escape_text(&channel.name);
+                if !profile::restricted() || profile::allows_channel(&channel.id) {
+                    format!("<a href=\"channel:{index}\">{name}</a>")
+                } else {
+                    name.to_string()
+                }
+            })
+            .collect();
+        self.label.set_markup(&links.join(" and "));
+        self.label.set_visible(!links.is_empty());
+        *self.channels.borrow_mut() = channels;
+    }
+}
+
 pub fn get() -> Rc<Ui> {
     UI.with(|ui| ui.borrow().clone().expect("The UI is not built yet"))
 }
@@ -384,7 +443,7 @@ struct Card {
     root: gtk::Box,
     picture: gtk::Picture,
     title: gtk::Label,
-    channel: gtk::LinkButton,
+    channel: ChannelLinks,
     details: gtk::Label,
     /// Who recommends a recommendation, links to their pages, and its categories and hashtags,
     /// links that narrow the recommendations down to it.
@@ -413,21 +472,7 @@ impl Card {
             .css_classes(["heading"])
             .build();
 
-        let channel = gtk::LinkButton::builder()
-            .cursor(&crate::ui::pointer())
-            .uri("cathode:channel")
-            .halign(gtk::Align::Start)
-            .build();
-        channel.set_has_tooltip(false);
-        channel.connect_activate_link({
-            let entry = entry.clone();
-            move |_| {
-                if let Some(entry) = entry.borrow().as_ref() {
-                    nav::open_channel(&entry.channel_id, &entry.channel);
-                }
-                glib::Propagation::Stop
-            }
-        });
+        let channel = ChannelLinks::new();
 
         let details = gtk::Label::builder()
             .xalign(0.0)
@@ -437,7 +482,7 @@ impl Card {
             .build();
 
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        line.append(&channel);
+        line.append(&channel.label);
         line.append(&details);
 
         let labels = labelled.then(|| {
@@ -639,11 +684,7 @@ impl Card {
         }
         self.title.set_text(&entry.title);
         self.title.set_tooltip_text(Some(&entry.title));
-        self.channel.set_label(&entry.channel);
-        self.channel.set_visible(!entry.channel.is_empty());
-        // In the restricted mode only the channels that are allowed can be visited.
-        self.channel
-            .set_sensitive(!profile::restricted() || profile::allows_channel(&entry.channel_id));
+        self.channel.set(entry);
         show_watched(&self.title, &self.details, &self.picture, entry);
         *self.entry.borrow_mut() = Some(entry.clone());
         nav::sync_queue_buttons();
@@ -1204,15 +1245,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .focusable(false)
         .css_classes(["title-2"])
         .build();
-    let video_channel = gtk::LinkButton::builder()
-        .cursor(&crate::ui::pointer())
-        .uri("cathode:channel")
-        .halign(gtk::Align::Start)
-        .build();
-    video_channel.connect_activate_link(|_| {
-        nav::open_current_channel();
-        glib::Propagation::Stop
-    });
+    let video_channel = ChannelLinks::new();
     let video_meta = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -1271,7 +1304,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
     let video_info = gtk::Box::new(gtk::Orientation::Vertical, 6);
     video_info.set_hexpand(true);
     video_info.append(&video_title);
-    video_info.append(&video_channel);
+    video_info.append(&video_channel.label);
     let video_link = LinkRow::new();
     video_info.append(&video_meta);
     video_info.append(&video_link.row);

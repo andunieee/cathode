@@ -231,6 +231,11 @@ pub fn receive(id: &str, mut entries: Vec<Entry>) {
             if entry.channel_id.is_empty() {
                 entry.channel_id = id.to_string();
             }
+            for channel in &mut entry.channels {
+                if channel.id.is_empty() && channel.name == entry.channel {
+                    channel.id = entry.channel_id.clone();
+                }
+            }
         }
 
         let received = state.received.entry(id.to_string()).or_default();
@@ -290,6 +295,7 @@ mod tests {
             title: id.to_string(),
             channel: String::new(),
             channel_id: String::new(),
+            channels: Vec::new(),
             duration: None,
             views: Some(views),
             published: None,

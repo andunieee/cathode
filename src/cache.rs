@@ -240,6 +240,7 @@ pub fn scan() -> Vec<CachedVideo> {
                 id: youtube_id(&id),
                 channel: String::new(),
                 channel_id: String::new(),
+                channels: Vec::new(),
                 duration: None,
                 views: None,
                 published: None,

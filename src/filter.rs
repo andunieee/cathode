@@ -402,6 +402,7 @@ mod tests {
             title: title.to_string(),
             channel: channel.to_string(),
             channel_id: String::new(),
+            channels: Vec::new(),
             duration: minutes.map(|minutes| minutes * 60.0),
             views: None,
             published,
