@@ -1803,8 +1803,8 @@ pub fn init(requests: UnboundedSender<Request>) {
     library::refresh();
     apply_mode();
     controls_changed();
-    // Videos that were not saved don't stay for long.
-    let expired = cache::expire();
+    // Videos that were not saved don't stay for long, except those the queue still needs.
+    let expired = cache::expire(&download_keepers());
     if expired > 0 {
         crate::log::info!("Deleted {expired} downloaded videos older than 48 hours");
     }
@@ -2323,8 +2323,8 @@ fn size_name(height: u32) -> String {
     }
 }
 
-/// The videos whose partial downloads must be kept: those in the queue, the one in the player, and
-/// anything being downloaded for something else, like a collection.
+/// The videos whose downloads must be kept from cleanup and expiry: those in the queue, the one
+/// in the player, and anything being downloaded for something else, like a collection.
 fn download_keepers() -> Vec<String> {
     with(|state| {
         let mut ids: Vec<String> = state

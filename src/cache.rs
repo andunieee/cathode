@@ -261,11 +261,14 @@ pub fn scan() -> Vec<CachedVideo> {
     videos
 }
 
-/// Deletes the videos older than 48 hours, and forgets about them. Returns how many there were.
-pub fn expire() -> usize {
+/// Deletes the videos older than 48 hours that aren't in `keep`, and forgets about them.
+/// Returns how many there were.
+pub fn expire(keep: &[String]) -> usize {
+    let keep: Vec<&str> = keep.iter().map(|id| bare_id(id)).collect();
     let now = SystemTime::now();
     let old: Vec<String> = video_files(&videos_dir())
         .into_iter()
+        .filter(|(stem, _)| !keep.contains(&parse_stem(stem).0))
         .filter(|(_, path)| {
             std::fs::metadata(path)
                 .and_then(|metadata| metadata.modified())
@@ -273,7 +276,7 @@ pub fn expire() -> usize {
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age > MAX_AGE)
         })
-        .map(|(id, _)| id)
+        .map(|(stem, _)| stem)
         .collect();
 
     delete(&old);
@@ -284,6 +287,13 @@ pub fn expire() -> usize {
         for entry in read_dir.filter_map(|entry| entry.ok()) {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("jpg") {
+                continue;
+            }
+            let kept = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| keep.contains(&parse_stem(stem).0));
+            if kept {
                 continue;
             }
             let age = entry
@@ -480,12 +490,22 @@ mod tests {
         };
         age("old.mp4", 49);
         age("recent.mp4", 47);
+        age("kept.mp4", 100);
+        age("kept.720p.mp4", 100);
+        age("kept.jpg", 100);
+        age("old.jpg", 100);
         age("old.txt", 100);
         write_index(&dir, &Index::new());
 
-        assert_eq!(expire(), 1);
+        assert_eq!(expire(&["kept".to_string()]), 1);
         assert!(!videos.join("old.mp4").exists());
+        assert!(!videos.join("old.jpg").exists());
         assert!(videos.join("recent.mp4").exists() && videos.join("old.txt").exists());
+        assert!(
+            videos.join("kept.mp4").exists()
+                && videos.join("kept.720p.mp4").exists()
+                && videos.join("kept.jpg").exists()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
