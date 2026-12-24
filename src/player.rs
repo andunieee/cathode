@@ -5,6 +5,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::mem::transmute;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -16,6 +17,9 @@ type GetIntegerv = unsafe extern "C" fn(u32, *mut i32);
 
 const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_VIEWPORT: u32 = 0x0BA2;
+
+/// Whether mpv has a new frame to draw.
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 /// Looks up OpenGL functions through whichever of EGL, GLX (Linux), WGL
 /// (Windows) or the OpenGL framework (macOS) the GTK renderer is using. Values that the proc-address entry
@@ -156,6 +160,8 @@ impl Player {
             init.set_property("keep-open", "yes")?;
             // Subtitles are switched on from the interface.
             init.set_property("sid", "no")?;
+            // Rendering happens on the main thread, it can't wait there for the time of the frame.
+            init.set_property("video-timing-offset", "0")?;
             Ok(())
         })
         .expect("Error while creating MPV");
@@ -207,7 +213,9 @@ impl Player {
                 match render {
                     // SAFETY: `render` is declared before `mpv` in `Player`, so it is dropped
                     // first, and it is also dropped on unrealize.
-                    Ok(render) => {
+                    Ok(mut render) => {
+                        // This must not capture: libmpv2 frees the closure before the context.
+                        render.set_update_callback(|| FRESH.store(true, Ordering::Release));
                         *player.render.borrow_mut() = Some(unsafe {
                             transmute::<RenderContext<'_>, RenderContext<'static>>(render)
                         });
@@ -302,13 +310,13 @@ impl Player {
             }
         });
 
-        // Redraw on every frame while something is playing.
+        // Redraw when there is a new frame.
         player.area.add_tick_callback({
             let player = Rc::downgrade(&player);
             move |area, _clock| {
                 if let Some(player) = player.upgrade()
                     && area.is_mapped()
-                    && (!player.is_paused() || player.settling.get() > 0)
+                    && (FRESH.swap(false, Ordering::AcqRel) || player.settling.get() > 0)
                 {
                     area.queue_render();
                 }
