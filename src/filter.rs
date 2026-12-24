@@ -3,14 +3,10 @@
 //! another order. Nothing is asked of YouTube or the relays: it only sifts through what was
 //! listed.
 
-use std::cell::Cell;
 use std::cmp::Ordering;
-use std::rc::Rc;
-
-use adw::prelude::*;
-use gtk::glib;
 
 use crate::fetch::Entry;
+use crate::widget::{Choice, Field};
 
 /// How long the videos shown are.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -190,7 +186,7 @@ impl Criteria {
         entries: &[Entry],
         hashtags_of: impl Fn(&Entry) -> Vec<String>,
     ) -> Vec<Entry> {
-        let now = glib::real_time() / 1_000_000;
+        let now = crate::clock::now();
         let terms = self.terms();
         let mut chosen: Vec<Entry> = entries
             .iter()
@@ -203,126 +199,46 @@ impl Criteria {
     }
 }
 
-/// The bar: a box of words, a menu of dates, one of lengths and one of orders, after any menus
-/// of the list's own.
+/// The bar: a box of words, a menu of dates, one of lengths and one of orders, after the menu of
+/// the list's own if it has one.
 pub struct Filter {
-    pub bar: gtk::Box,
-    words: gtk::SearchEntry,
-    age: gtk::DropDown,
-    length: gtk::DropDown,
-    sort: gtk::DropDown,
-    /// The menus of the list's own, which show everything on their first item.
-    menus: Vec<gtk::DropDown>,
-    clear_button: gtk::Button,
-    /// While the bar is set from the code, when its changes aren't the user's.
-    quiet: Cell<bool>,
+    pub words: Field,
+    pub age: Choice,
+    pub length: Choice,
+    pub sort: Choice,
+    /// The menu of the list's own, which shows everything on its first item.
+    pub menu: Option<Choice>,
+    /// Called whenever the user changes what the bar lets through, or in what order.
+    pub changed: fn(),
 }
 
 impl Filter {
-    /// `listed` names the order the videos were listed in, `menus` are put before the bar's own
-    /// and cleared with them. `changed` is called whenever the user changes what the bar lets
-    /// through, or in what order, or a menu of `menus` changes.
-    pub fn new(listed: &str, menus: Vec<gtk::DropDown>, changed: impl Fn() + 'static) -> Rc<Self> {
-        let words = gtk::SearchEntry::builder()
-            .placeholder_text("Filter by words or #hashtags")
-            .hexpand(true)
-            .build();
-        let menu = |names: Vec<&str>| {
-            let dropdown = gtk::DropDown::from_strings(&names);
-            dropdown.set_cursor(Some(&crate::ui::pointer()));
-            dropdown
-        };
-        let age = menu(Age::ALL.iter().map(|(_, name)| *name).collect());
-        let length = menu(Length::ALL.iter().map(|(_, name)| *name).collect());
-        let sort = menu(
-            Sort::ALL
-                .iter()
-                .map(|(sort, name)| if *sort == Sort::Listed { listed } else { *name })
-                .collect(),
-        );
-        let clear_button = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("edit-clear-symbolic")
-            .tooltip_text("Show all the videos")
-            .css_classes(["flat"])
-            .visible(false)
-            .build();
-
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        bar.set_margin_start(12);
-        bar.set_margin_end(12);
-        bar.set_margin_bottom(6);
-        for menu in &menus {
-            bar.append(menu);
+    /// `keys` are those of the words, the dates, the lengths and the orders.
+    pub fn new(keys: [&'static str; 4], menu: Option<Choice>, changed: fn()) -> Self {
+        let [words, age, length, sort] = keys;
+        Self {
+            words: Field::new(words),
+            age: Choice::new(age, Age::ALL.map(|(_, name)| name)),
+            length: Choice::new(length, Length::ALL.map(|(_, name)| name)),
+            sort: Choice::new(sort, Sort::ALL.map(|(_, name)| name)),
+            menu,
+            changed,
         }
-        bar.append(&words);
-        bar.append(&age);
-        bar.append(&length);
-        bar.append(&sort);
-        bar.append(&clear_button);
-
-        let filter = Rc::new(Self {
-            bar,
-            words,
-            age,
-            length,
-            sort,
-            menus,
-            clear_button,
-            quiet: Cell::new(false),
-        });
-
-        let changed = Rc::new(changed);
-        let notify = {
-            let filter = Rc::downgrade(&filter);
-            move || {
-                let Some(filter) = filter.upgrade() else {
-                    return;
-                };
-                filter.clear_button.set_visible(!filter.is_clear());
-                if !filter.quiet.get() {
-                    changed();
-                }
-            }
-        };
-        let notify = Rc::new(notify);
-        filter.words.connect_search_changed({
-            let notify = notify.clone();
-            move |_| notify()
-        });
-        for dropdown in [&filter.age, &filter.length, &filter.sort]
-            .into_iter()
-            .chain(&filter.menus)
-        {
-            let notify = notify.clone();
-            dropdown.connect_selected_notify(move |_| notify());
-        }
-        filter.clear_button.connect_clicked({
-            let filter = Rc::downgrade(&filter);
-            let notify = notify.clone();
-            move |_| {
-                if let Some(filter) = filter.upgrade() {
-                    filter.set_quietly(|| filter.reset());
-                    notify();
-                }
-            }
-        });
-        filter
     }
 
     pub fn criteria(&self) -> Criteria {
         Criteria {
-            words: self.words.text().to_string(),
+            words: self.words.text(),
             age: Age::ALL
-                .get(self.age.selected() as usize)
+                .get(self.age.selected())
                 .map(|(age, _)| *age)
                 .unwrap_or_default(),
             length: Length::ALL
-                .get(self.length.selected() as usize)
+                .get(self.length.selected())
                 .map(|(length, _)| *length)
                 .unwrap_or_default(),
             sort: Sort::ALL
-                .get(self.sort.selected() as usize)
+                .get(self.sort.selected())
                 .map(|(sort, _)| *sort)
                 .unwrap_or_default(),
         }
@@ -330,13 +246,7 @@ impl Filter {
 
     /// Whether everything is shown in the order it was listed in.
     pub fn is_clear(&self) -> bool {
-        self.criteria() == Criteria::default() && self.menus.iter().all(|menu| menu.selected() == 0)
-    }
-
-    /// Shows the clear button when there is something to clear, after the code changed the
-    /// menus of the list's own without telling.
-    pub fn refresh(&self) {
-        self.clear_button.set_visible(!self.is_clear());
+        self.criteria() == Criteria::default() && self.menu.iter().all(|menu| menu.selected() == 0)
     }
 
     /// Narrows the videos down to the ones with the hashtag too, as typing it would.
@@ -349,45 +259,40 @@ impl Filter {
         {
             return;
         }
-        let text = match text.trim_end() {
+        self.words.set_text(&match text.trim_end() {
             "" => hashtag,
             words => format!("{words} {hashtag}"),
-        };
-        self.words.set_text(&text);
-        self.words.set_position(-1);
+        });
+        (self.changed)();
     }
 
-    /// Lets through what `criteria` does, in its order, without telling. The menus of the list's
-    /// own show everything.
+    /// Lets through what `criteria` does, in its order, without telling. The menu of the list's
+    /// own shows everything.
     pub fn set_criteria(&self, criteria: &Criteria) {
-        fn position<T: PartialEq>(all: &[(T, &str)], value: &T) -> u32 {
-            all.iter().position(|(item, _)| item == value).unwrap_or(0) as u32
+        fn position<T: PartialEq>(all: &[(T, &str)], value: &T) -> usize {
+            all.iter().position(|(item, _)| item == value).unwrap_or(0)
         }
-        self.set_quietly(|| {
-            self.reset();
-            self.words.set_text(&criteria.words);
-            self.age.set_selected(position(&Age::ALL, &criteria.age));
-            self.length
-                .set_selected(position(&Length::ALL, &criteria.length));
-            self.sort.set_selected(position(&Sort::ALL, &criteria.sort));
-        });
-        self.refresh();
+        self.reset();
+        self.words.set_text(&criteria.words);
+        self.age.set_selected(position(&Age::ALL, &criteria.age));
+        self.length
+            .set_selected(position(&Length::ALL, &criteria.length));
+        self.sort.set_selected(position(&Sort::ALL, &criteria.sort));
+    }
+
+    pub fn clear(&self) {
+        self.reset();
+        (self.changed)();
     }
 
     fn reset(&self) {
         self.words.set_text("");
-        for dropdown in [&self.age, &self.length, &self.sort]
+        for choice in [&self.age, &self.length, &self.sort]
             .into_iter()
-            .chain(&self.menus)
+            .chain(&self.menu)
         {
-            dropdown.set_selected(0);
+            choice.set_selected(0);
         }
-    }
-
-    fn set_quietly(&self, change: impl FnOnce()) {
-        self.quiet.set(true);
-        change();
-        self.quiet.set(false);
     }
 }
 

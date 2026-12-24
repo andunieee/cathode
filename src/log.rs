@@ -1,6 +1,5 @@
-//! The log of what the app does. It goes to `cathode.log` in the data directory, as the app
-//! detaches from the terminal and its output is lost, and to stderr when it runs in the
-//! foreground. The previous run's log is kept as `cathode.old.log`.
+//! The log of what the app does. It goes to stderr and to `cathode.log` in the data directory, for
+//! when there is no terminal. The previous run's log is kept as `cathode.old.log`.
 
 use std::fs::File;
 use std::io::Write;
@@ -37,7 +36,7 @@ pub fn init() {
 
 pub fn write(level: &str, message: std::fmt::Arguments) {
     let line = format!("{} {level:<5} {message}\n", timestamp());
-    eprint!("{line}");
+    let _ = std::io::stderr().write_all(line.as_bytes());
     if let Some(file) = FILE.lock().unwrap().as_mut() {
         let _ = file.write_all(line.as_bytes());
     }

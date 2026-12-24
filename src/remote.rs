@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gtk::prelude::*;
-use gtk::{gdk, glib};
 use hypereffect::{LineBuffer, Metadata, Outbox, RendererMessage};
 use iroh::endpoint::{Incoming, RecvStream, presets};
 use iroh::{Endpoint, SecretKey};
@@ -285,8 +283,6 @@ struct Local {
     /// The videos of the latest searches by id, in the order they came.
     found: HashMap<String, Entry>,
     found_order: Vec<String>,
-    /// What to call when the code or the paired phones change, until it returns `false`.
-    listeners: Vec<Box<dyn Fn() -> bool>>,
 }
 
 thread_local! {
@@ -303,9 +299,9 @@ pub fn init() {
     if enabled() {
         start();
     }
-    glib::timeout_add_seconds_local(1, || {
+    crate::app::every(Duration::from_secs(1), || {
         push_status();
-        glib::ControlFlow::Continue
+        false
     });
 }
 
@@ -362,22 +358,6 @@ pub fn unpair(key: &str) {
             });
         }
     });
-    changed();
-}
-
-/// Calls `listener` when the code or the paired phones change, until it returns `false`.
-pub fn connect_changed(listener: impl Fn() -> bool + 'static) {
-    with(|local| local.listeners.push(Box::new(listener)));
-}
-
-fn changed() {
-    // The listeners are called out of `LOCAL`, they read it.
-    let mut listeners = with(|local| std::mem::take(&mut local.listeners));
-    listeners.retain(|listener| listener());
-    with(|local| {
-        listeners.append(&mut local.listeners);
-        local.listeners = listeners;
-    });
 }
 
 /// Saves a phone that just paired, on the main thread.
@@ -389,12 +369,11 @@ fn paired(key: String) {
         if !config.devices.iter().any(|device| device.key == key) {
             config.devices.push(Device {
                 key,
-                paired: glib::real_time() / 1_000_000,
+                paired: crate::clock::now(),
             });
             config.save();
         }
     });
-    changed();
 }
 
 fn start() {
@@ -449,7 +428,7 @@ fn push_status() {
 
 /// Does what a phone asked, from any thread.
 pub fn command(command: Command) {
-    glib::MainContext::default().invoke(move || run(command));
+    crate::app::invoke(move || run(command));
 }
 
 fn run(command: Command) {
@@ -727,7 +706,7 @@ fn admit(shared: &Shared, key: &str, params: &BTreeMap<String, String>) -> bool 
         keys.insert(key.to_owned());
     });
     let key = key.to_owned();
-    glib::MainContext::default().invoke(move || paired(key));
+    crate::app::invoke(move || paired(key));
     true
 }
 
@@ -767,7 +746,7 @@ async fn session(incoming: Incoming, shared: Arc<Shared>) -> Result<(), String> 
     let mut out = Outbox::new();
     out.metadata(
         Metadata::new()
-            .name(format!("Cathode ({})", glib::host_name()))
+            .name(format!("Cathode ({})", host_name()))
             .icon(ICON),
     );
     if !admit(&shared, &key, &params) {
@@ -826,7 +805,7 @@ async fn session(incoming: Incoming, shared: Arc<Shared>) -> Result<(), String> 
 }
 
 /// The QR code of the address, black on white with the quiet zone it needs.
-pub fn qr_code(text: &str) -> Option<gdk::Texture> {
+pub fn qr_code(text: &str) -> Option<rune::Pixels> {
     use qrcode::{Color, QrCode};
 
     const SCALE: usize = 8;
@@ -850,14 +829,14 @@ pub fn qr_code(text: &str) -> Option<gdk::Texture> {
             }
         }
     }
-    Some(
-        gdk::MemoryTexture::new(
-            side as i32,
-            side as i32,
-            gdk::MemoryFormat::R8g8b8a8,
-            &glib::Bytes::from_owned(pixels),
-            side * 4,
-        )
-        .upcast(),
-    )
+    Some(rune::Pixels::from_rgba(side as u32, side as u32, pixels))
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "desktop".to_string())
 }

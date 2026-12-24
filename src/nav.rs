@@ -1,5 +1,5 @@
-//! Pages, history, the queue and everything that decides what the widgets show.
-//! Everything here runs on the GTK main thread.
+//! Pages, history, the queue and everything that decides what the window shows.
+//! Everything here runs on the main thread.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -7,15 +7,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use adw::prelude::*;
-use gtk::{gdk, gio, glib};
+use rune::Pixels;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::allowed;
+use crate::app;
 use crate::cache;
 use crate::channels;
+use crate::clock;
 use crate::collections;
 use crate::controls;
+use crate::dialog::Dialog;
 use crate::fetch::{
     Chapter, Entry, Request, Response, SearchFilter, SearchSort, Source, Thumbnail, VideoInfo,
 };
@@ -30,23 +32,24 @@ use crate::social;
 use crate::state::{self, CaptionMode};
 use crate::subscriptions::{self, Subscription};
 use crate::suggestions;
-use crate::ui::{self, CacheRow, Ui};
+use crate::ui::{self, CacheRow, Fact, HistoryDay, HistoryRow, Person, QueueRow, Ui, VideoPage};
+use crate::widget::{self, Part};
 
 /// The videos shown at first on the history page, and each time it is scrolled to the end.
 const HISTORY_PAGE: usize = 10;
 /// How often the subscriptions are checked for new videos.
-const FEED_REFRESH_SECONDS: u32 = 15 * 60;
+const FEED_REFRESH_SECONDS: u64 = 15 * 60;
 /// How long to wait between asking for the suggestions of two videos.
-const SUGGESTION_WAIT_SECONDS: u32 = 30;
+const SUGGESTION_WAIT_SECONDS: u64 = 30;
 /// How often the people followed are checked for new recommendations.
-const SOCIAL_SYNC_SECONDS: u32 = 15 * 60;
+const SOCIAL_SYNC_SECONDS: u64 = 15 * 60;
 /// How often partial downloads nothing is waiting for are deleted from the cache.
-const CACHE_CLEANUP_SECONDS: u32 = 10 * 60;
+const CACHE_CLEANUP_SECONDS: u64 = 10 * 60;
 /// How long before the latest recommendations of a person are asked for again on their page.
 const SOCIAL_LATEST_SECONDS: u64 = 60;
 /// How long a page shown again keeps trying to scroll back to where it was left, while what it
 /// lists is still arriving.
-const SCROLL_BACK_MICROS: i64 = 10_000_000;
+const SCROLL_BACK: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 enum Page {
@@ -121,8 +124,8 @@ impl Page {
     }
 }
 
-/// How far a scrolled window of a page was scrolled, across and down.
-type Scroll = (glib::WeakRef<gtk::ScrolledWindow>, f64, f64);
+/// How far a part of a page was scrolled, by its key.
+type Scroll = (&'static str, f32);
 
 /// A page of the history of the pages, with what it showed, to show it again as it was left.
 struct Visit {
@@ -132,7 +135,7 @@ struct Visit {
     listing: Option<Rc<RefCell<Listing>>>,
     /// What the filter of the results let through.
     criteria: Criteria,
-    /// How far the scrolled windows of the page were scrolled, empty until it is left.
+    /// How far the parts of the page were scrolled, empty until it is left.
     scrolls: Vec<Scroll>,
     /// How many videos the history page showed.
     watched_shown: usize,
@@ -210,14 +213,13 @@ struct State {
     info_lookups: HashSet<String>,
 
     /// Small thumbnails for lists, and large ones for video pages.
-    thumbnails: [HashMap<String, gdk::Texture>; 2],
+    thumbnails: [HashMap<String, Pixels>; 2],
     thumbnails_requested: HashSet<(String, bool)>,
-    /// The pictures of channels, by channel id, and the avatars waiting for theirs.
-    avatars: HashMap<String, gdk::Texture>,
+    /// The pictures of channels, by channel id.
+    avatars: HashMap<String, Pixels>,
     avatars_requested: HashSet<String>,
-    waiting_avatars: HashMap<String, Vec<glib::WeakRef<adw::Avatar>>>,
     /// The same for the people followed, by public key, and whose profile was asked for.
-    social_pictures: HashMap<String, gdk::Texture>,
+    social_pictures: HashMap<String, Pixels>,
     social_profiles_requested: HashSet<String>,
     /// Whether the indexers have a relay list of each person whose profile was looked up.
     social_relay_lists: HashMap<String, bool>,
@@ -228,7 +230,6 @@ struct State {
     /// What the channels say about themselves, by channel id, and the ones asked for.
     channel_abouts: HashMap<String, crate::fetch::ChannelAbout>,
     channel_abouts_requested: HashSet<String>,
-    waiting_pictures: HashMap<String, Vec<glib::WeakRef<gtk::Picture>>>,
 
     queue: Vec<QueueItem>,
     /// The queue downloads one video at a time, this is the one being downloaded.
@@ -256,8 +257,8 @@ struct State {
     pending_seek: Option<(String, f64)>,
     /// Where each video was left, by YouTube id, whatever file it was played from.
     positions: HashMap<String, f64>,
-    /// Width limits of the queue sidebar to go back to, while in fullscreen.
-    sidebar_widths: Option<(f64, f64)>,
+    /// Whether the library sidebar was open before the video took the whole window.
+    immersive: bool,
     /// Where to pause, when the playback started from a chapter.
     chapter_stop: Option<f64>,
     /// The search of what the restricted mode allows that is running, and the key of its page.
@@ -280,15 +281,12 @@ struct State {
     /// The categories in the menu over the recommendations, with how many videos have each, in
     /// the order of the menu after its first item.
     recommendation_categories: Vec<(String, usize)>,
-    /// While that menu is filled, when their changes aren't the user's.
-    filling_recommendation_filters: bool,
     /// How many recommendations are shown, of how many there are.
     recommendation_counts: (usize, usize),
 
-    /// Where to read the next entries of the history file from, and the day of the last one shown.
+    /// Where to read the next entries of the history file from.
     history_offset: u64,
     history_done: bool,
-    history_day: Option<String>,
     /// How many videos the history page shows.
     watched_shown: usize,
 }
@@ -310,7 +308,7 @@ thread_local! {
         segment_lookups: HashSet::new(),
         name_lookups: HashSet::new(),
         named: (0, 0),
-        sidebar_widths: None,
+        immersive: false,
         infos: HashMap::new(),
         credited_channels: HashMap::new(),
         credited_lookups: HashSet::new(),
@@ -320,7 +318,6 @@ thread_local! {
         thumbnails_requested: HashSet::new(),
         avatars: HashMap::new(),
         avatars_requested: HashSet::new(),
-        waiting_avatars: HashMap::new(),
         social_pictures: HashMap::new(),
         social_profiles_requested: HashSet::new(),
         social_relay_lists: HashMap::new(),
@@ -328,7 +325,6 @@ thread_local! {
         social_latest_pending: HashSet::new(),
         channel_abouts: HashMap::new(),
         channel_abouts_requested: HashSet::new(),
-        waiting_pictures: HashMap::new(),
         queue: Vec::new(),
         queue_downloading: None,
         inflight: HashMap::new(),
@@ -344,16 +340,14 @@ thread_local! {
         suggestion_ids: Vec::new(),
         recommendation_ids: Vec::new(),
         recommendation_categories: Vec::new(),
-        filling_recommendation_filters: false,
         recommendation_counts: (0, 0),
         history_offset: u64::MAX,
         history_done: true,
-        history_day: None,
         watched_shown: 0,
     });
 }
 
-/// Never call into GTK from inside `f`, signal handlers may well come back here.
+/// Never call what may come back here from inside `f`.
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|state| f(&mut state.borrow_mut()))
 }
@@ -370,8 +364,27 @@ fn current() -> Page {
     with(|state| state.history[state.index].page.clone())
 }
 
+/// How long a passing message stays.
+const TOAST: Duration = Duration::from_secs(5);
+
 pub fn toast(message: &str) {
-    ui::get().toasts.add_toast(adw::Toast::new(message));
+    thread_local! {
+        static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let id = LAST.get() + 1;
+    LAST.set(id);
+    ui::get()
+        .toasts
+        .borrow_mut()
+        .push((id, message.to_string()));
+    app::after(TOAST, move || dismiss_toast(id));
+}
+
+pub fn dismiss_toast(id: u64) {
+    ui::get()
+        .toasts
+        .borrow_mut()
+        .retain(|(other, _)| *other != id);
 }
 
 /// Shows a message at the top of the video for a moment.
@@ -379,97 +392,57 @@ pub fn player_message(message: &str) {
     let ui = ui::get();
     ui.player_message.set_text(message);
     ui.player_message.set_visible(true);
-    if let Some(timer) = ui.player_message_timer.borrow_mut().take() {
-        timer.remove();
+    if let Some(timer) = ui.player_message_timer.take() {
+        app::cancel(timer);
     }
-    let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(1200), || {
-        let ui = ui::get();
-        ui.player_message_timer.borrow_mut().take();
-        ui.player_message.set_visible(false);
+    let timer = app::after(Duration::from_millis(1200), || {
+        ui::get().player_message.set_visible(false);
     });
-    *ui.player_message_timer.borrow_mut() = Some(timer);
+    ui.player_message_timer.set(Some(timer));
 }
+
+/// The menus of the player, which keep its bar shown while one is open.
+pub const PLAYER_MENUS: [&str; 5] = ["volume", "captions", "chapters", "player-settings", "speed"];
 
 /// Shows the bar under the video and the mouse pointer, and hides them again after a while without
 /// the mouse moving.
 pub fn show_player_controls() {
     let ui = ui::get();
-    ui.player_controls.remove_css_class("faded");
-    ui.player_controls.set_can_target(true);
-    ui.exit_theater.remove_css_class("faded");
-    ui.exit_theater.set_can_target(true);
-    ui.player_frame.set_cursor(None);
-    if let Some(timer) = ui.player_controls_timer.borrow_mut().take() {
-        timer.remove();
+    ui.player_controls.set(true);
+    if let Some(timer) = ui.player_controls_timer.take() {
+        app::cancel(timer);
     }
-    let timer = glib::timeout_add_seconds_local_once(2, || {
-        let ui = ui::get();
-        ui.player_controls_timer.borrow_mut().take();
-        // Kept while paused, while the pointer is on it, and while one of its menus is open.
-        let menus = [
-            &ui.volume,
-            &ui.captions_button,
-            &ui.chapters_button,
-            &ui.player_settings,
-        ];
-        // The dropdown doesn't say whether it's open, but its list is a popover among its children.
-        let speed_open =
-            std::iter::successors(ui.speed.first_child(), |child| child.next_sibling())
-                .any(|child| child.is::<gtk::Popover>() && child.is_visible());
-        if ui.player.is_paused()
-            || ui.player_controls_hover.contains_pointer()
-            || ui.exit_theater_hover.contains_pointer()
-            || menus.iter().any(|menu| menu.is_active())
-            || speed_open
-        {
-            return;
-        }
-        ui.player_controls.add_css_class("faded");
-        // Clicks go to the video, not to the invisible buttons.
-        ui.player_controls.set_can_target(false);
-        ui.exit_theater.add_css_class("faded");
-        ui.exit_theater.set_can_target(false);
-        // The mouse pointer goes away with it, over the video only.
-        ui.player_frame.set_cursor_from_name(Some("none"));
+    let timer = app::after(Duration::from_secs(2), || {
+        app::later(|app, _| {
+            let ui = ui::get();
+            // Kept while paused, while the pointer is on it, and while one of its menus is open.
+            if ui.player.is_paused()
+                || ui.player_controls_hover.get()
+                || ui.seeking.get()
+                || PLAYER_MENUS.iter().any(|menu| app.is_open(menu))
+            {
+                return;
+            }
+            ui.player_controls.set(false);
+        });
     });
-    *ui.player_controls_timer.borrow_mut() = Some(timer);
+    ui.player_controls_timer.set(Some(timer));
 }
 
 /// Shows or hides the list of keyboard shortcuts in the middle of the window.
 pub fn toggle_shortcuts() {
     let ui = ui::get();
-    if ui.shortcuts.is_visible() {
+    if ui.shortcuts.get() {
         hide_shortcuts();
-        return;
-    }
-    if ui.player.id().is_none() {
-        return;
-    }
-    fit_shortcuts(&ui);
-    ui.shortcuts.set_visible(true);
-    // The bar would show through the panel, and the list has the window to itself.
-    ui.player_controls.set_visible(false);
-    if let Some(timer) = ui.player_controls_timer.borrow_mut().take() {
-        timer.remove();
+    } else if ui.player.id().is_some() {
+        ui.shortcuts.set(true);
     }
 }
 
 /// Hides the list and brings the player controls back.
 fn hide_shortcuts() {
-    let ui = ui::get();
-    if !ui.shortcuts.is_visible() {
-        return;
-    }
-    ui.shortcuts.set_visible(false);
-    ui.player_controls.set_visible(true);
-    show_player_controls();
-}
-
-/// Keeps the list within the window, so it scrolls in a small one.
-fn fit_shortcuts(ui: &crate::ui::Ui) {
-    let height = (ui.window.height() - 72).max(100);
-    if ui.shortcuts_scroll.max_content_height() != height {
-        ui.shortcuts_scroll.set_max_content_height(height);
+    if ui::get().shortcuts.replace(false) {
+        show_player_controls();
     }
 }
 
@@ -490,77 +463,57 @@ pub fn details(entry: &Entry) -> String {
 
 // Thumbnails
 
-/// The thumbnail of a video if we have it. Otherwise it is requested, and `picture` is given
-/// the texture when it arrives.
-pub fn thumbnail(id: &str, large: bool, picture: Option<&gtk::Picture>) -> Option<gdk::Texture> {
+/// The thumbnail of a video if we have it. Otherwise it is requested, and shown when it arrives.
+pub fn thumbnail(id: &str, large: bool) -> Option<Pixels> {
     // Files have no thumbnail to be had.
-    if id.starts_with(collections::LOCAL_PREFIX) {
+    if id.is_empty() || id.starts_with(collections::LOCAL_PREFIX) {
         return None;
     }
 
-    let (texture, request) = with(|state| {
-        if let Some(texture) = state.thumbnails[large as usize].get(id) {
-            return (Some(texture.clone()), false);
-        }
-
-        if let Some(picture) = picture {
-            state
-                .waiting_pictures
-                .entry(id.to_string())
-                .or_default()
-                .push(picture.downgrade());
-        }
-        (
+    let (picture, request) = with(|state| match state.thumbnails[large as usize].get(id) {
+        Some(picture) => (Some(picture.clone()), false),
+        None => (
             None,
             state.thumbnails_requested.insert((id.to_string(), large)),
-        )
+        ),
     });
-
     if request {
         send(Request::Thumbnail {
             id: id.to_string(),
             large,
         });
     }
-    texture
+    picture
 }
 
-/// Gives the avatar the picture of the channel, now if we have it or when it arrives.
-pub fn channel_avatar(id: &str, avatar: &adw::Avatar) {
-    avatar.set_widget_name(id);
-    avatar.set_custom_image(gdk::Paintable::NONE);
+/// The picture of the page of a video: the large thumbnail, or the small one until it comes.
+pub fn video_picture(id: &str) -> Option<Pixels> {
+    thumbnail(id, true).or_else(|| with(|state| state.thumbnails[0].get(id).cloned()))
+}
+
+/// The picture of a channel, or of a person by their public key, if we have it. That of a channel
+/// is requested otherwise.
+pub fn avatar(id: &str) -> Option<Pixels> {
     if id.is_empty() {
-        return;
+        return None;
     }
-    let (texture, request) = with(|state| {
-        if let Some(texture) = state.avatars.get(id) {
-            return (Some(texture.clone()), false);
+    let person = id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let (picture, request) = with(|state| {
+        if person {
+            return (state.social_pictures.get(id).cloned(), false);
         }
-        state
-            .waiting_avatars
-            .entry(id.to_string())
-            .or_default()
-            .push(avatar.downgrade());
-        (None, state.avatars_requested.insert(id.to_string()))
+        match state.avatars.get(id) {
+            Some(picture) => (Some(picture.clone()), false),
+            None => (None, state.avatars_requested.insert(id.to_string())),
+        }
     });
-    if let Some(texture) = texture {
-        avatar.set_custom_image(Some(&texture));
-    }
     if request {
         send(Request::Avatar { id: id.to_string() });
     }
+    picture
 }
 
 // Results
-
-fn append_to(store: &gio::ListStore, entries: &[Entry]) {
-    let objects: Vec<glib::BoxedAnyObject> = entries
-        .iter()
-        .cloned()
-        .map(glib::BoxedAnyObject::new)
-        .collect();
-    store.extend_from_slice(&objects);
-}
 
 /// The hashtags of a video, for the filters to narrow the videos down by.
 fn hashtags_of(entry: &Entry) -> Vec<String> {
@@ -577,26 +530,14 @@ fn append_entries(ui: &Ui, entries: &[Entry]) {
         .collect();
     let entries = criteria.select(&entries, hashtags_of);
     if criteria.sort == Sort::Listed {
-        append_to(&ui.store, &entries);
+        ui.store.borrow_mut().extend(entries);
         return;
     }
-    let at = |position: u32| {
-        ui.store
-            .item(position)
-            .and_downcast::<glib::BoxedAnyObject>()
-            .map(|object| object.borrow::<Entry>().clone())
-    };
+    let mut store = ui.store.borrow_mut();
     for entry in entries {
         // After the ones it ties with, which came first.
-        let (mut low, mut high) = (0, ui.store.n_items());
-        while low < high {
-            let middle = low + (high - low) / 2;
-            match at(middle) {
-                Some(other) if criteria.sort.compare(&other, &entry).is_le() => low = middle + 1,
-                _ => high = middle,
-            }
-        }
-        ui.store.insert(low, &glib::BoxedAnyObject::new(entry));
+        let at = store.partition_point(|other| criteria.sort.compare(other, &entry).is_le());
+        store.insert(at, entry);
     }
 }
 
@@ -635,8 +576,8 @@ fn kept_listing(key: &str) -> Option<Rc<RefCell<Listing>>> {
 
 /// Fills the results with what `listing` has so far.
 fn show_entries(ui: &Ui, key: &str, listing: &Rc<RefCell<Listing>>) {
-    ui.stack.set_visible_child_name("results");
-    ui.store.remove_all();
+    ui.stack.show("results");
+    ui.store.borrow_mut().clear();
     let (entries, channels) = {
         let listing = listing.borrow();
         (listing.entries.clone(), listing.channels.clone())
@@ -661,7 +602,7 @@ fn update_results_status() {
     });
 
     let ui = ui::get();
-    let shown = ui.store.n_items() as usize;
+    let shown = ui.store.borrow().len();
     let results = if ui.results_filter.criteria().is_empty() {
         format!("{count} results")
     } else {
@@ -673,7 +614,13 @@ fn update_results_status() {
         (_, true) => results,
         (_, false) => format!("{results}, loading more…"),
     };
-    ui.results_status.set_text(&text);
+    set_results_status(&text);
+}
+
+fn set_results_status(text: &str) {
+    let status = &ui::get().results_status;
+    status.set_text(text);
+    status.set_active(false);
 }
 
 /// The filter of the results changed, the ones listed so far are sifted through again.
@@ -683,39 +630,19 @@ pub fn results_filter_changed() {
         return;
     };
     let entries = listing.borrow().entries.clone();
-    ui.store.remove_all();
+    ui.store.borrow_mut().clear();
     append_entries(&ui, &entries);
     update_results_status();
 }
 
-/// Fills the row of channels above the results, which is hidden when there are none.
+/// Fills the row of channels above the results.
 fn show_channel_results(channels: &[ChannelRef]) {
-    let ui = ui::get();
-    while let Some(child) = ui.channel_results.first_child() {
-        ui.channel_results.remove(&child);
-    }
-    for channel in channels
+    *ui::get().channel_results.borrow_mut() = channels
         .iter()
         .filter(|c| !profile::restricted() || profile::allows_channel(&c.id))
         .filter(|c| !muted::channel_muted(&c.id))
-    {
-        let button = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .label(&channel.name)
-            .tooltip_text("Open the channel")
-            .build();
-        let (id, name) = (channel.id.clone(), channel.name.clone());
-        button.connect_clicked(move |_| {
-            navigate(Page::Channel {
-                id: id.clone(),
-                name: name.clone(),
-                query: String::new(),
-            })
-        });
-        ui.channel_results.append(&button);
-    }
-    ui.channel_results_row
-        .set_visible(ui.channel_results.first_child().is_some());
+        .cloned()
+        .collect();
 }
 
 /// Shows the results the page had, the latest ones of its key for a page not shown before, or
@@ -742,7 +669,7 @@ fn show_listing(key: String, source: Source) {
 
 // Video page
 
-fn playing_rumble() -> bool {
+pub fn playing_rumble() -> bool {
     with(|state| state.playing.as_ref().is_some_and(|e| is_rumble(&e.id)))
 }
 
@@ -770,10 +697,6 @@ fn show_video(entry: &Entry) {
         .map(|info| info.entry.title.as_str())
         .filter(|title| !title.is_empty())
         .unwrap_or(&entry.title);
-    ui.video_title.set_text(title);
-    // A file has no page on YouTube.
-    ui.video_link
-        .set(Some(entry.url.as_str()).filter(|url| !url.is_empty()));
     // Listings that don't say which channels a video is credited to take it from its details.
     let channels = if !entry.channels.is_empty() {
         entry
@@ -783,7 +706,6 @@ fn show_video(entry: &Entry) {
             .filter(|info| !info.credited_channels().is_empty())
             .unwrap_or(entry)
     };
-    ui.video_channel.set(channels);
 
     let mut meta = Vec::new();
     if history::is_watched(&entry.id) {
@@ -820,46 +742,26 @@ fn show_video(entry: &Entry) {
         }
         meta.push(saved);
     }
-    ui.video_meta.set_text(&meta.join("  ·  "));
 
-    ui.video_description.set_text(&match &info {
+    let description = match &info {
         Some(info) => info.description.clone(),
         None if entry.url.is_empty() => local_path(&entry.id)
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
         None => "Loading details…".to_string(),
-    });
+    };
 
-    let chapters = chapters_of(&entry.id);
-    clear_rows(&ui.video_chapters);
-    ui.video_chapters.set_visible(!chapters.is_empty());
-    for chapter in &chapters {
-        let row = adw::ActionRow::builder()
-            .title(&chapter.title)
-            .subtitle(format::duration(chapter.start))
-            .use_markup(false)
-            .activatable(true)
-            .cursor(&crate::ui::pointer())
-            .build();
-        row.add_prefix(&gtk::Image::from_icon_name("media-playback-start-symbolic"));
-        ui.video_chapters.append(&row);
-    }
-
-    let large = thumbnail(&entry.id, true, None);
-    let small = with(|state| state.thumbnails[0].get(&entry.id).cloned());
-    ui.video_picture.set_paintable(large.or(small).as_ref());
-    ui.video_picture
-        .set_opacity(if history::is_watched(&entry.id) {
-            0.5
-        } else {
-            1.0
-        });
-}
-
-fn clear_rows(list: &gtk::ListBox) {
-    while let Some(row) = list.row_at_index(0) {
-        list.remove(&row);
-    }
+    let page = VideoPage {
+        id: entry.id.clone(),
+        title: title.to_string(),
+        // A file has no page on YouTube.
+        link: entry.url.clone(),
+        channels: channels.credited_channels(),
+        meta: meta.join("  ·  "),
+        description,
+        chapters: chapters_of(&entry.id),
+    };
+    *ui.video.borrow_mut() = page;
 }
 
 /// The chapters of a video, once its details are known. Details are stored under the key of its video page.
@@ -876,51 +778,23 @@ fn chapters_of(id: &str) -> Vec<Chapter> {
 /// Fills the chapters of the player controls, and marks them on the seek bar.
 fn show_player_chapters() {
     let ui = ui::get();
-    let chapters = ui
+    *ui.chapters.borrow_mut() = ui
         .player
         .id()
         .map(|id| chapters_of(&id))
         .unwrap_or_default();
-
-    clear_rows(&ui.chapters_list);
-    ui.seek.clear_marks();
-    ui.chapters_button
-        .set_visible(settings::get().show_chapters_button && !chapters.is_empty());
-
-    for chapter in &chapters {
-        let label = gtk::Label::builder()
-            .label(format!(
-                "{}  {}",
-                format::duration(chapter.start),
-                chapter.title
-            ))
-            .xalign(0.0)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        ui.chapters_list.append(&label);
-    }
-
-    if let Some(total) = chapters.last().map(|chapter| chapter.end) {
-        for chapter in chapters.iter().skip(1) {
-            ui.seek
-                .add_mark(chapter.start / total, gtk::PositionType::Bottom, None);
-        }
-    }
 }
 
-/// What the seek bar tells about the point `x` of its `width` pixels: the chapter and sponsor
+/// What the seek bar tells about the point `at` of it, from 0 to 1: the chapter and sponsor
 /// segment there, and the frame of the video there once its storyboard is made.
-pub fn seek_tooltip(x: f64, width: f64) -> Option<(String, Option<gdk::Texture>)> {
+pub fn seek_tooltip(at: f64) -> Option<(String, Option<Pixels>)> {
     let ui = ui::get();
     let id = ui.player.id()?;
     let duration = ui.player.duration();
-    if duration <= 0.0 || width <= 0.0 {
+    if duration <= 0.0 {
         return None;
     }
-    let time = (x / width).clamp(0.0, 1.0) * duration;
+    let time = at.clamp(0.0, 1.0) * duration;
 
     let mut lines = Vec::new();
     if let Some(chapter) = chapters_of(&id)
@@ -932,7 +806,6 @@ pub fn seek_tooltip(x: f64, width: f64) -> Option<(String, Option<gdk::Texture>)
     if ui
         .sponsor_spans
         .borrow()
-        .1
         .iter()
         .any(|(start, end)| time >= *start && time < *end)
     {
@@ -950,23 +823,13 @@ pub fn seek_tooltip(x: f64, width: f64) -> Option<(String, Option<gdk::Texture>)
 }
 
 /// A picture that came from the fetcher, ready to be shown.
-fn texture(image: Thumbnail) -> gdk::Texture {
-    let bytes = glib::Bytes::from_owned(image.rgba);
-    gdk::MemoryTexture::new(
-        image.width as i32,
-        image.height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        image.width as usize * 4,
-    )
-    .upcast()
+fn picture(image: Thumbnail) -> Pixels {
+    Pixels::from_rgba(image.width, image.height, image.rgba)
 }
 
 /// Paints the sponsor segments on the seek bar.
 fn show_sponsor_marks(segments: Vec<(f64, f64)>) {
-    let ui = ui::get();
-    ui.sponsor_spans.borrow_mut().1 = segments;
-    ui.seek_marks.queue_draw();
+    *ui::get().sponsor_spans.borrow_mut() = segments;
 }
 
 /// Plays a chapter of the video on the current page, and pauses when it ends.
@@ -1096,33 +959,16 @@ fn apply_mode() {
     let ui = ui::get();
     let restricted = profile::restricted();
 
-    ui.title_stack
-        .set_visible_child_name(if restricted { "restricted" } else { "search" });
-    ui.downloads.set_visible(!restricted);
     update_related();
     // The subscriptions would be a way around the restricted mode.
     ui.subs_toggle.set_visible(!restricted);
     if restricted {
-        set_sidebar_toggle(&ui.subs_toggle, false);
+        ui.subs_toggle.set_active(false);
     }
-    ui.settings_button.set_visible(!restricted);
-    ui.controls_button
-        .set_visible(settings::get().show_restricted_controls);
-    ui.controls_button.set_tooltip_text(Some(if restricted {
-        "Turn off the restricted mode"
-    } else {
-        "Turn on the restricted mode"
-    }));
-    ultra_strict_changed();
+    refresh_queue();
 }
 
-/// Locks the volume, the queue and starting or stopping videos on the desktop while the ultra
-/// strict mode is on, for the remote alone to change them.
 pub fn ultra_strict_changed() {
-    let ui = ui::get();
-    let locked = profile::ultra_strict();
-    ui.volume.set_sensitive(!locked);
-    ui.clear_queue.set_sensitive(!locked);
     refresh_queue();
 }
 
@@ -1138,19 +984,12 @@ fn locked_by_remote() -> bool {
 
 /// Applies which player buttons the settings show, and whether the restricted mode can be set up.
 pub fn controls_changed() {
-    let ui = ui::get();
     let settings = settings::get();
-    let popped = ui.popout.borrow().is_some();
-
-    ui.theater_button
-        .set_visible(!popped && settings.show_theater_button);
-    ui.fullscreen_button
-        .set_visible(settings.show_fullscreen_button);
-    ui.popout_button.set_visible(settings.show_popout_button);
-    ui.speed.set_visible(settings.show_speed_button);
-    ui.controls_button
-        .set_visible(settings.show_restricted_controls);
-    crate::preferences::show_restricted_controls(settings.show_restricted_controls);
+    let page = &ui::get().settings_page;
+    if page.shown() == "parental" && !settings.show_restricted_controls {
+        // The page being looked at just went away.
+        page.show("general");
+    }
     social_changed(settings.show_social);
     // The chapters button shows for videos that have chapters, if the setting allows.
     show_player_chapters();
@@ -1185,8 +1024,6 @@ pub fn set_restricted(restricted: bool) {
     apply_mode();
     restore_session();
     show();
-    // The videos watched belong to the history of the mode that is now on.
-    crate::ui::refresh_watched();
     // The channels to keep up to date are not the same in the restricted mode.
     refresh_feed();
     if !restricted {
@@ -1224,14 +1061,14 @@ fn update_allow_buttons() {
     let show = settings::get().show_restricted_controls;
     ui.allow_channel
         .set_visible(show && editable && channel.is_some());
-    ui.allow_channel.set_label(channel.unwrap_or_default());
+    ui.allow_channel.set_text(channel.unwrap_or_default());
     let video_visible = match &video {
         Some((_, allowed)) => editable || *allowed,
         None => false,
     };
     ui.allow_video.set_visible(show && video_visible);
     ui.allow_video
-        .set_label(video.map(|(label, _)| label).unwrap_or_default());
+        .set_text(video.map(|(label, _)| label).unwrap_or_default());
     library::set_allow_button(
         show && editable && collection.is_some(),
         collection.unwrap_or_default(),
@@ -1250,7 +1087,7 @@ fn update_allow_buttons() {
     };
     ui.mute_channel.set_visible(channel_muted.is_some());
     if let Some(muted_now) = channel_muted {
-        ui.mute_channel.set_label(if muted_now {
+        ui.mute_channel.set_text(if muted_now {
             "Unmute channel"
         } else {
             "Mute channel"
@@ -1263,7 +1100,7 @@ fn update_allow_buttons() {
     ui.hide_video.set_visible(video_hidden.is_some());
     if let Some(hidden) = video_hidden {
         ui.hide_video
-            .set_label(if hidden { "Unhide" } else { "Hide" });
+            .set_text(if hidden { "Unhide" } else { "Hide" });
     }
 }
 
@@ -1304,8 +1141,6 @@ pub fn remove_video_allowed(entry: Entry) {
                 update_allow_buttons();
                 if !page_allowed(&current()) {
                     open_home();
-                } else if matches!(current(), Page::Home) {
-                    controls::show_home();
                 }
             }
             Err(error) => toast(&format!("Could not save the profile: {error}")),
@@ -1437,7 +1272,6 @@ pub fn unhide_video(id: &str) {
 
 /// Shows the pages of videos again without what was just muted or hidden.
 fn muted_changed() {
-    crate::preferences::refresh_muted();
     update_allow_buttons();
     if !matches!(current(), Page::Settings) {
         show_again();
@@ -1528,13 +1362,11 @@ fn show() {
             filter,
         } => {
             ui.channel_header.set_visible(false);
-            ui.channel_link.set(None);
+            ui.channel_link.set_visible(false);
 
-            ui.syncing.set(true);
             ui.search_entry.set_text(&query);
-            ui.sort.set_selected(sort as u8 as u32);
-            ui.filter.set_selected(filter as u8 as u32);
-            ui.syncing.set(false);
+            ui.sort.set_selected(sort as usize);
+            ui.filter.set_selected(filter as usize);
 
             show_listing(
                 key,
@@ -1546,37 +1378,33 @@ fn show() {
             );
         }
         Page::Home => {
-            ui.stack.set_visible_child_name("home");
+            ui.stack.show("home");
             controls::show_home();
             if !profile::restricted() {
                 show_feed();
             }
         }
-        Page::Settings => {
-            ui.stack.set_visible_child_name("settings");
-            controls::show_settings();
-        }
+        Page::Settings => ui.stack.show("settings"),
         Page::Playlist { id, title } => {
             ui.channel_header.set_visible(true);
             ui.channel_title.set_text(&title);
             // There is nothing to search in a playlist.
             ui.channel_entry.set_visible(false);
-            ui.channel_link.set(Some(&format!(
+            set_link(&format!(
                 "https://www.youtube.com/playlist?list={}",
                 crate::fetch::bare_id(&id)
-            )));
+            ));
 
+            ui.channel_avatar.visible.set(false);
             show_listing(key, Source::Playlist { id });
         }
         Page::Channel { id, name, query } => {
             ui.channel_header.set_visible(true);
             ui.channel_title.set_text(&name);
-            ui.channel_avatar.set_text(Some(&name));
-            ui.channel_avatar.set_visible(true);
-            channel_avatar(&id, &ui.channel_avatar);
+            ui.channel_avatar.set(&id, &name);
             ui.channel_entry.set_text(&query);
             ui.channel_entry.set_visible(true);
-            ui.channel_link.set(Some(&crate::fetch::channel_url(&id)));
+            set_link(&crate::fetch::channel_url(&id));
             show_channel_about(&id);
             show_channel_language(&id);
 
@@ -1595,7 +1423,7 @@ fn show() {
             }
         }
         Page::Video(entry) => {
-            ui.stack.set_visible_child_name("video");
+            ui.stack.show("video");
             show_video(&entry);
 
             // A file has nothing to look up.
@@ -1610,51 +1438,54 @@ fn show() {
             ui.channel_header.set_visible(true);
             ui.channel_title
                 .set_text(&format!("Suggested after {}", entry.title));
-            ui.channel_avatar.set_visible(false);
+            ui.channel_avatar.visible.set(false);
             ui.channel_entry.set_visible(false);
-            ui.channel_link.set(None);
+            ui.channel_link.set_visible(false);
 
             show_listing(key, Source::Related { id: entry.id });
         }
         Page::Cache => show_cache(),
         Page::History => show_history(watched_shown),
         Page::Collection(name) => {
-            ui.stack.set_visible_child_name("collection");
+            ui.stack.show("collection");
             library::show_collection(&name);
         }
         Page::Allowed { query } => {
             ui.channel_header.set_visible(false);
-            ui.channel_link.set(None);
+            ui.channel_link.set_visible(false);
             ui.allowed_entry.set_text(&query);
             show_allowed(key, &query);
         }
         Page::Person { pubkey } => show_person(key, &pubkey),
     }
 
-    update_details(&ui);
     update_allow_buttons();
     update_subscribe_button();
     scroll_back(&ui, scrolls, shown);
 }
 
-/// The scrolled windows of the page on screen, not those inside them.
-fn page_scrolls(ui: &Ui) -> Vec<gtk::ScrolledWindow> {
-    fn find(widget: &gtk::Widget, found: &mut Vec<gtk::ScrolledWindow>) {
-        if let Some(window) = widget.downcast_ref::<gtk::ScrolledWindow>() {
-            found.push(window.clone());
-            return;
-        }
-        let mut child = widget.first_child();
-        while let Some(widget) = child {
-            find(&widget, found);
-            child = widget.next_sibling();
-        }
+fn set_link(link: &str) {
+    let label = &ui::get().channel_link;
+    label.set_text(link);
+    label.set_visible(true);
+}
+
+/// The keys of the parts of the page on screen that scroll.
+fn page_scrolls(ui: &Ui) -> &'static [&'static str] {
+    match ui.stack.shown() {
+        "home" => &[
+            "scroll-home",
+            "scroll-latest",
+            "scroll-suggestions",
+            "scroll-recommendations",
+        ],
+        "results" => &["scroll-results"],
+        "video" => &["scroll-video"],
+        "cache" => &["scroll-cache"],
+        "history" => &["scroll-history"],
+        "collection" => &["scroll-collection"],
+        _ => &[],
     }
-    let mut found = Vec::new();
-    if let Some(page) = ui.stack.visible_child() {
-        find(&page, &mut found);
-    }
-    found
 }
 
 /// Keeps how the page on screen is left: the filter of its results, how far it is scrolled and
@@ -1669,13 +1500,7 @@ fn remember_view() {
     };
     let scrolls: Vec<Scroll> = page_scrolls(&ui)
         .iter()
-        .map(|window| {
-            (
-                window.downgrade(),
-                window.hadjustment().value(),
-                window.vadjustment().value(),
-            )
-        })
+        .map(|key| (*key, ui.scroller(key).offset()))
         .collect();
     with(|state| {
         let watched_shown = state.watched_shown;
@@ -1695,60 +1520,21 @@ fn show_again() {
 }
 
 /// Scrolls the page back to where it was left, or to the top of one not shown before. What it
-/// lists may not be laid out yet or still be arriving, so this is tried again on each frame
-/// until it is reached, the page is scrolled by hand, or another one is shown (`shown`).
+/// lists may still be arriving, so this is tried again until it is reached, the page is scrolled
+/// by hand, or another one is shown (`shown`).
 fn scroll_back(ui: &Ui, scrolls: Vec<Scroll>, shown: u64) {
     let scrolls = if scrolls.is_empty() {
-        page_scrolls(ui)
-            .iter()
-            .map(|window| (window.downgrade(), 0.0, 0.0))
-            .collect()
+        page_scrolls(ui).iter().map(|key| (*key, 0.0)).collect()
     } else {
         scrolls
     };
-    let started = glib::monotonic_time();
-    for (window, across, down) in scrolls {
-        let Some(window) = window.upgrade() else {
-            continue;
-        };
-        let frames = Cell::new(0);
-        // Where each adjustment was left on the last frame, and how long it was then.
-        let last: Cell<Option<[(f64, f64); 2]>> = Cell::new(None);
-        window.add_tick_callback(move |window, _| {
-            if with(|state| state.shown_count) != shown
-                || glib::monotonic_time() - started > SCROLL_BACK_MICROS
-            {
-                return glib::ControlFlow::Break;
-            }
-            let adjustments = [(window.hadjustment(), across), (window.vadjustment(), down)];
-            // The first frames lay the page out, which may move it.
-            frames.set(frames.get() + 1);
-            let moved = |(adjustment, _): &(gtk::Adjustment, f64), (value, upper): (f64, f64)| {
-                (adjustment.value() - value).abs() > 0.5 && adjustment.upper() == upper
-            };
-            if frames.get() > 3
-                && let Some(last) = last.get()
-                && adjustments.iter().zip(last).any(|(a, l)| moved(a, l))
-            {
-                return glib::ControlFlow::Break;
-            }
-            let mut reached = true;
-            for (adjustment, target) in &adjustments {
-                if (adjustment.value() - target).abs() > 0.5 {
-                    adjustment.set_value(*target);
-                }
-                reached &= (adjustment.value() - target).abs() <= 0.5;
-            }
-            last.set(Some(
-                adjustments.map(|(adjustment, _)| (adjustment.value(), adjustment.upper())),
-            ));
-            // Laid out where it should be, and staying there.
-            if reached && frames.get() > 3 {
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
+    for (key, offset) in scrolls {
+        widget::scroll_back(
+            move || ui::get().scroller(key),
+            offset,
+            SCROLL_BACK,
+            move || with(|state| state.shown_count) == shown,
+        );
     }
 }
 
@@ -1796,7 +1582,6 @@ pub fn init(requests: UnboundedSender<Request>) {
     collections::init();
     state::init();
     muted::init();
-    crate::preferences::refresh_muted();
     restore_sidebars();
     restore_playback();
     restore_session();
@@ -1814,32 +1599,38 @@ pub fn init(requests: UnboundedSender<Request>) {
     refresh_subscriptions();
     show();
 
-    ui::get().window.connect_close_request(|_| {
-        save_session();
-        glib::Propagation::Proceed
-    });
-    glib::timeout_add_seconds_local(15, || {
+    app::every(Duration::from_secs(15), || {
         if !ui::get().player.is_paused() {
             save_session();
         }
-        glib::ControlFlow::Continue
+        false
     });
 
     suggest_next();
     refresh_feed();
-    glib::timeout_add_seconds_local(FEED_REFRESH_SECONDS, || {
+    app::every(Duration::from_secs(FEED_REFRESH_SECONDS), || {
         refresh_feed();
-        glib::ControlFlow::Continue
+        true
     });
-    glib::timeout_add_seconds_local(SOCIAL_SYNC_SECONDS, || {
+    app::every(Duration::from_secs(SOCIAL_SYNC_SECONDS), || {
         social_sync();
-        glib::ControlFlow::Continue
+        true
     });
     // Downloads left behind by a crash, or by a video taken out of the queue, don't stay.
-    glib::timeout_add_seconds_local(CACHE_CLEANUP_SECONDS, || {
+    app::every(Duration::from_secs(CACHE_CLEANUP_SECONDS), || {
         cleanup_partials();
-        glib::ControlFlow::Continue
+        true
     });
+}
+
+/// Searches for what the search bar says.
+pub fn search_typed() {
+    let ui = ui::get();
+    search(
+        &ui.search_entry.text(),
+        SearchSort::ALL[ui.sort.selected()],
+        SearchFilter::ALL[ui.filter.selected()],
+    );
 }
 
 pub fn search(query: &str, sort: SearchSort, filter: SearchFilter) {
@@ -2062,8 +1853,7 @@ fn update_channel_videos(id: &str) {
         None => show_entries(&ui, &current().key(), &listing),
     }
     if let Some(error) = channels::failure(id).filter(|_| done) {
-        ui.results_status
-            .set_text(&format!("Failed to load: {error}"));
+        set_results_status(&format!("Failed to load: {error}"));
     }
 }
 
@@ -2146,7 +1936,7 @@ pub fn mark_unwatched(entry: &Entry) {
     match history::remove(&entry.id) {
         Ok(()) => {
             toast("Marked as not watched");
-            ui::refresh_watched();
+            refresh_queue();
         }
         Err(error) => toast(&format!("Could not write the history: {error}")),
     }
@@ -2164,7 +1954,7 @@ pub fn mark_watched(entry: &Entry) {
     suggestions::watched(&entry.id);
     remove_suggestion(&entry.id);
     toast("Marked as watched");
-    ui::refresh_watched();
+    refresh_queue();
     drop_watched(&entry.id);
 }
 
@@ -2366,18 +2156,11 @@ fn start_download(entry: Entry) {
     }
 }
 
-/// Checks the size the video has in the player in the settings menu of the player.
-fn sync_size_buttons(id: &str) {
-    let ui = ui::get();
-    let height = wanted_size(id).unwrap_or(settings::get().max_height);
-
-    ui.syncing.set(true);
-    for (button, (size, _)) in ui.size_buttons.iter().zip(settings::QUALITIES) {
-        if size == height {
-            button.set_active(true);
-        }
-    }
-    ui.syncing.set(false);
+/// The size the video in the player is wanted at.
+pub fn playing_size() -> u32 {
+    playing_id()
+        .and_then(|id| wanted_size(&id))
+        .unwrap_or(settings::get().max_height)
 }
 
 /// Plays the video from another file, from where it was.
@@ -2458,18 +2241,6 @@ pub fn set_size(height: u32) {
 pub fn set_progress_bar(visible: bool) {
     if let Err(error) = settings::update(|s| s.hide_progress_bar = !visible) {
         toast(&format!("Could not save the settings: {error}"));
-    }
-    apply_immersive();
-}
-
-/// Shows the progress bar with the time, or the skip buttons when it is hidden. Filling the window
-/// has more of them.
-pub fn apply_progress_bar(fullscreen: bool) {
-    let ui = ui::get();
-    let hidden = settings::get().hide_progress_bar;
-    ui.seek_row.set_visible(!hidden);
-    for (button, fullscreen_only) in &ui.skip_buttons {
-        button.set_visible(hidden && (fullscreen || !fullscreen_only));
     }
 }
 
@@ -2593,7 +2364,7 @@ pub fn play(entry: Entry) {
 
     crate::log::info!("playing {} ({})", entry.id, entry.title);
     let ui = ui::get();
-    set_sidebar_toggle(&ui.queue_toggle, true);
+    ui.queue_toggle.set_active(true);
     let previous = with(|state| {
         state.watched_through = None;
         if state.start_paused.as_deref() != Some(&entry.id) {
@@ -2601,7 +2372,6 @@ pub fn play(entry: Entry) {
         }
         state.playing.replace(entry.clone())
     });
-    caption_options_changed();
     show_player(&entry);
     refresh_queue();
     // Moving on from a video played through leaves it watched.
@@ -2622,7 +2392,6 @@ pub fn play(entry: Entry) {
 fn show_player(entry: &Entry) {
     let ui = ui::get();
     ui.player_frame.set_visible(true);
-    sync_size_buttons(&entry.id);
     if with(|state| state.switching.as_deref() != Some(&entry.id)) {
         ui.size_status.set_visible(false);
     }
@@ -2657,7 +2426,7 @@ fn show_player(entry: &Entry) {
 }
 
 /// Writes the queue, the video in the player and where the queued videos were left off.
-fn save_session() {
+pub fn save_session() {
     remember_position();
     let (queue, playing, positions) = with(|state| {
         let queue: Vec<Entry> = state.queue.iter().map(|item| item.entry.clone()).collect();
@@ -2788,11 +2557,7 @@ fn start_playback(entry: &Entry, path: &std::path::Path) {
         }
     }
     ui.player_status.set_visible(false);
-    ui.play_button.set_icon_name(if paused {
-        "media-playback-start-symbolic"
-    } else {
-        "media-playback-pause-symbolic"
-    });
+    ui.paused.set(paused);
     refresh_queue();
     save_session();
 }
@@ -2814,11 +2579,7 @@ fn is_paused() -> bool {
 
 /// Shows whether the video is paused on the button of the player.
 fn show_pause_button(paused: bool) {
-    ui::get().play_button.set_icon_name(if paused {
-        "media-playback-start-symbolic"
-    } else {
-        "media-playback-pause-symbolic"
-    });
+    ui::get().paused.set(paused);
 }
 
 /// What the player says while it waits for the video to download, which can be paused first.
@@ -2910,9 +2671,7 @@ fn unload_player() {
     let ui = ui::get();
     ui.theater.set(false);
     leave_fullscreen(&ui);
-    if let Some(window) = dock_player(&ui) {
-        window.close();
-    }
+    dock_player(&ui);
     apply_immersive();
     ui.player.stop();
     refresh_captions();
@@ -2923,14 +2682,10 @@ fn unload_player() {
         state.chapter_stop = None;
         state.pending_seek = None;
     });
-    caption_options_changed();
     ui.player_status.set_visible(false);
-    ui.shortcuts.set_visible(false);
-    // The list hides the bar, which the next video wants back.
-    ui.player_controls.set_visible(true);
+    ui.shortcuts.set(false);
     ui.player_frame.set_visible(false);
-    ui.play_button
-        .set_icon_name("media-playback-pause-symbolic");
+    ui.paused.set(false);
     refresh_queue();
 }
 
@@ -2962,15 +2717,13 @@ fn remember_playback(change: impl Fn(&mut state::State)) {
 
 /// Puts the volume and the speed back as they were left.
 fn restore_playback() {
-    let ui = ui::get();
     let saved = state::get();
     if let Some(volume) = saved.volume {
-        ui.volume_scale.set_value(volume.clamp(0.0, 1.0));
+        ui::select_volume(volume.clamp(0.0, 1.0));
     }
     if let Some(speed) = saved.speed {
         ui::select_speed(speed.clamp(ui::MIN_SPEED, ui::MAX_SPEED));
     }
-    sync_caption_mode(saved.caption_mode);
     apply_caption_mode(None);
 }
 
@@ -2986,55 +2739,13 @@ pub fn caption_mode_label(mode: CaptionMode) -> String {
     }
 }
 
-/// The thumbnails option changed, so the textures kept are of the other kind. Everything
+/// The thumbnails option changed, so the pictures kept are of the other kind. Everything
 /// on screen asks for its thumbnail again, the rest when it is shown.
 pub fn thumbnails_changed() {
     with(|state| {
         state.thumbnails = [HashMap::new(), HashMap::new()];
         state.thumbnails_requested.clear();
     });
-    ui::refresh_thumbnails();
-    refresh_queue();
-
-    // The picture of the video page, which isn't part of a list.
-    if let Page::Video(entry) = current() {
-        let ui = ui::get();
-        let large = thumbnail(&entry.id, true, None);
-        let small = with(|state| state.thumbnails[0].get(&entry.id).cloned());
-        ui.video_picture.set_paintable(large.or(small).as_ref());
-    }
-}
-
-/// Brings the subtitle choices up to date with a new default language.
-pub fn default_language_changed() {
-    let ui = ui::get();
-    if let Some(button) = ui.caption_modes.get(CaptionMode::Default as usize) {
-        button.set_label(Some(&caption_mode_label(CaptionMode::Default)));
-    }
-    caption_options_changed();
-}
-
-/// Rumble videos have no subtitles, so their choices are left out.
-fn caption_options_changed() {
-    let ui = ui::get();
-    let rumble = playing_rumble();
-    for (index, button) in ui.caption_modes.iter().enumerate() {
-        let has_default = index != CaptionMode::Default as usize || settings::language().is_some();
-        button.set_visible(!rumble && has_default);
-    }
-    ui.captions_button
-        .set_visible(!rumble && !ui.caption_tracks.borrow().0.is_empty());
-}
-
-/// Checks the choice for the mode, without acting on it.
-fn sync_caption_mode(mode: CaptionMode) {
-    let ui = ui::get();
-    ui.syncing.set(true);
-    if let Some(button) = ui.caption_modes.get(mode as usize) {
-        button.set_active(true);
-    }
-    ui.syncing.set(false);
-    default_language_changed();
 }
 
 /// What mpv should prefer when picking a caption track: the language of the mode.
@@ -3101,7 +2812,6 @@ pub fn toggle_captions() {
         CaptionMode::Original if settings::language().is_some() => CaptionMode::Default,
         _ => CaptionMode::Off,
     };
-    sync_caption_mode(mode);
     set_caption_mode(mode);
 }
 
@@ -3117,13 +2827,10 @@ pub fn pick_caption(row: usize) {
             .get(index)
             .map(|track| track.id)
     });
-    ui.captions_button.popdown();
+    app::later(|app, _| app.close("captions"));
     match track {
         Some(id) => ui.player.select_caption(id),
-        None => {
-            sync_caption_mode(CaptionMode::Off);
-            set_caption_mode(CaptionMode::Off);
-        }
+        None => set_caption_mode(CaptionMode::Off),
     }
     refresh_captions();
 }
@@ -3136,42 +2843,7 @@ fn refresh_captions() {
         return;
     }
 
-    clear_rows(&ui.captions_list);
-    ui.captions_button
-        .set_visible(!now.0.is_empty() && !playing_rumble());
-    let selected = now.1;
-    let rows = std::iter::once(("Off", selected.is_none())).chain(
-        now.0
-            .iter()
-            .map(|t| (t.label.as_str(), selected == Some(t.id))),
-    );
-    for (label, active) in rows {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.set_margin_top(6);
-        row.set_margin_bottom(6);
-        row.set_margin_start(12);
-        row.set_margin_end(12);
-        let name = gtk::Label::builder()
-            .label(label)
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        row.append(&name);
-        let check = gtk::Image::from_icon_name("object-select-symbolic");
-        check.set_opacity(if active { 1.0 } else { 0.0 });
-        row.append(&check);
-        ui.captions_list.append(&row);
-    }
     *ui.caption_tracks.borrow_mut() = now;
-}
-
-pub fn volume_icon(volume: f64, muted: bool) -> &'static str {
-    match volume {
-        _ if muted || volume <= 0.0 => "audio-volume-muted-symbolic",
-        v if v < 0.34 => "audio-volume-low-symbolic",
-        v if v < 0.67 => "audio-volume-medium-symbolic",
-        _ => "audio-volume-high-symbolic",
-    }
 }
 
 pub fn toggle_mute() {
@@ -3181,8 +2853,7 @@ pub fn toggle_mute() {
     let ui = ui::get();
     let muted = !ui.player.is_muted();
     ui.player.set_muted(muted);
-    ui.volume
-        .set_icon_name(volume_icon(ui.volume_scale.value(), muted));
+    ui.muted.set(muted);
     player_message(if muted { "Muted" } else { "Unmuted" });
 }
 
@@ -3195,12 +2866,8 @@ pub fn change_volume(delta: f64) {
     if ui.player.is_muted() {
         toggle_mute();
     }
-    ui.volume_scale
-        .set_value((ui.volume_scale.value() + delta).clamp(0.0, 1.0));
-    player_message(&format!(
-        "Volume: {}%",
-        (ui.volume_scale.value() * 100.0).round()
-    ));
+    ui::select_volume((ui.volume.get() + delta).clamp(0.0, 1.0));
+    player_message(&format!("Volume: {}%", (ui.volume.get() * 100.0).round()));
 }
 
 /// Makes the playback faster or slower by a step, whatever the speeds on offer.
@@ -3306,14 +2973,13 @@ pub fn toggle_fullscreen() {
         return;
     }
 
-    if ui.popout.borrow().is_none() {
+    if !ui.popout.get() {
         ui.theater.set(false);
     }
     if fullscreen {
-        let window = video_window(&ui);
-        ui.was_fullscreen.set(window.is_fullscreen());
+        ui.was_fullscreen.set(video_window(&ui).fullscreen.get());
         ui.fullscreen.set(true);
-        window.set_fullscreened(true);
+        set_window_fullscreen(&ui, true);
     } else {
         leave_fullscreen(&ui);
     }
@@ -3324,7 +2990,7 @@ pub fn toggle_fullscreen() {
 /// Fills the window with the video, leaving fullscreen when it was on.
 pub fn toggle_theater() {
     let ui = ui::get();
-    if ui.popout.borrow().is_some() {
+    if ui.popout.get() {
         return;
     }
     if ui.theater.get() {
@@ -3345,10 +3011,9 @@ pub fn toggle_theater() {
 /// Moves the video into a window of its own, or back into the queue sidebar.
 pub fn toggle_popout() {
     let ui = ui::get();
-    if ui.popout.borrow().is_some() {
-        if let Some(window) = dock_player(&ui) {
-            window.close();
-        }
+    if ui.popout.get() {
+        dock_player(&ui);
+        apply_immersive();
         return;
     }
     if !ui.player_frame.is_visible() {
@@ -3358,69 +3023,49 @@ pub fn toggle_popout() {
 }
 
 /// The window the video is in, its own when it is popped out.
-fn video_window(ui: &crate::ui::Ui) -> gtk::Window {
-    match ui.popout.borrow().as_ref() {
-        Some(window) => window.clone(),
-        None => ui.window.clone().upcast(),
+fn video_window(ui: &Ui) -> &ui::Window {
+    if ui.popout.get() {
+        &ui.popout_window
+    } else {
+        &ui.window
     }
 }
 
-fn pop_out(ui: &crate::ui::Ui) {
+fn set_window_fullscreen(ui: &Ui, fullscreen: bool) {
+    if ui.popout.get() {
+        app::later_popout(move |_, tx| tx.set_full_screen(fullscreen));
+    } else {
+        app::later(move |_, tx| tx.set_full_screen(fullscreen));
+    }
+}
+
+fn pop_out(ui: &Ui) {
     crate::log::info!("popping the player out");
     // A window of its own, free of this one's layout and fullscreen.
     ui.theater.set(false);
     leave_fullscreen(ui);
-
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(
-        &gtk::Label::builder()
-            .label("Cathode")
-            .css_classes(["heading"])
-            .build(),
-    ));
-    let window = gtk::Window::builder()
-        .title("Cathode")
-        .default_width(960)
-        .default_height(540)
-        .build();
-    window.set_titlebar(Some(&header));
-    ui.player_frame.unparent();
-    window.set_child(Some(&ui.player_frame));
-    window.connect_fullscreened_notify(|_| fullscreen_changed());
-    // Closing the window leaves the video playing here, in the sidebar.
-    window.connect_close_request(|_| {
-        let ui = ui::get();
-        dock_player(&ui);
-        glib::Propagation::Proceed
-    });
-
-    *ui.popout.borrow_mut() = Some(window.clone());
+    ui.popout.set(true);
+    ui.popout_window.fullscreen.set(false);
     apply_immersive();
-    window.present();
+    crate::view::open_popout();
     show_player_controls();
 }
 
-/// Takes the video out of its own window, if it has one, and gives the window back to close.
-fn dock_player(ui: &crate::ui::Ui) -> Option<gtk::Window> {
-    let window = ui.popout.borrow_mut().take()?;
+/// Takes the video out of its own window, if it has one, and closes that.
+fn dock_player(ui: &Ui) {
+    if !ui.popout.replace(false) {
+        return;
+    }
     crate::log::info!("docking the player back");
     // The fullscreen of the video was its window's, which is going away.
     ui.fullscreen.set(false);
-    // Take the video out of the window before it starts closing: a window that still had it
-    // would unparent it from the queue sidebar afterwards.
-    window.set_child(None::<&gtk::Widget>);
-    ui.queue_content.append(&ui.player_frame);
-    ui.player_frame.set_vexpand(false);
-    ui.player_frame.set_valign(gtk::Align::Fill);
-    // The tick callback may be asleep until the frame has a height again.
-    ui.player_overlay.set_vexpand(false);
-    let width = ui.queue_content.width();
-    if width > 0 {
-        let height = (width as f32 * 9.0 / 16.0).round() as i32;
-        ui.player_overlay.set_height_request(height);
-    }
+    crate::view::close_popout();
+}
+
+/// The window of the video was closed, which leaves the video playing in the sidebar.
+pub fn popout_closed() {
+    dock_player(&ui::get());
     apply_immersive();
-    Some(window)
 }
 
 /// Back to a normal window, whatever mode the video was in. False when it was a normal one already.
@@ -3437,9 +3082,9 @@ fn exit_immersive() -> bool {
 }
 
 /// Takes the video out of fullscreen, keeping the window fullscreen if it was before the video.
-fn leave_fullscreen(ui: &crate::ui::Ui) {
+fn leave_fullscreen(ui: &Ui) {
     if ui.fullscreen.replace(false) && !ui.was_fullscreen.get() {
-        video_window(ui).set_fullscreened(false);
+        set_window_fullscreen(ui, false);
     }
 }
 
@@ -3447,7 +3092,7 @@ fn leave_fullscreen(ui: &crate::ui::Ui) {
 /// nothing to close.
 pub fn escape() -> bool {
     let ui = ui::get();
-    if ui.shortcuts.is_visible() {
+    if ui.shortcuts.get() {
         hide_shortcuts();
         return true;
     }
@@ -3462,86 +3107,25 @@ pub fn leave_theater() {
     apply_immersive();
 }
 
-/// Theater mode and fullscreen make the queue sidebar take the whole window, with only the player
-/// in it. The header bar, and with it the window buttons, goes away.
+/// Theater mode and fullscreen leave only the player in the window. The library sidebar doesn't
+/// come back after, the queue does.
 fn apply_immersive() {
     let ui = ui::get();
-    let popped = ui.popout.borrow().is_some();
-    let fullscreen = ui.fullscreen.get();
-    let theater = ui.theater.get() && !popped;
-    // The video fills the window it is in, whichever that is.
-    let filling = popped || theater || fullscreen;
-    // Only the main window's layout changes: a popped out video has its own.
-    let immersive = !popped && (theater || fullscreen);
-    let split = &ui.queue_split;
-
-    // The way out floats over the video, where the header bar would be.
-    ui.exit_theater.set_visible(theater && !fullscreen);
-    ui.theater_button
-        .set_visible(!popped && settings::get().show_theater_button);
-    ui.theater_button.set_tooltip_text(Some(if theater {
-        "Leave theater mode (Shift+F)"
-    } else {
-        "Theater mode (Shift+F)"
-    }));
-    let (icon, tooltip) = if fullscreen {
-        ("view-restore-symbolic", "Leave fullscreen (F)")
-    } else {
-        ("view-fullscreen-symbolic", "Fullscreen (F)")
-    };
-    ui.fullscreen_button.set_icon_name(icon);
-    ui.fullscreen_button.set_tooltip_text(Some(tooltip));
-    ui.popout_button.set_icon_name(if popped {
-        "process-stop-symbolic"
-    } else {
-        "window-new-symbolic"
-    });
-    ui.popout_button.set_tooltip_text(Some(if popped {
-        "Bring the video back"
-    } else {
-        "Play in a separate window"
-    }));
-    apply_progress_bar(filling);
-
-    // Sit under the queue normally, take the whole window once it is gone.
-    ui.player_frame.set_vexpand(filling);
-    ui.player_frame.set_valign(gtk::Align::Fill);
-
-    let saved = with(|state| state.sidebar_widths);
-    if immersive == saved.is_some() {
-        return;
+    let immersive = ui.immersive();
+    if with(|state| std::mem::replace(&mut state.immersive, immersive)) != immersive && immersive {
+        ui.subs_toggle.set_active(false);
+        ui.queue_toggle.set_active(true);
     }
-
-    if immersive {
-        with(|state| {
-            state.sidebar_widths = Some((split.max_sidebar_width(), split.sidebar_width_fraction()))
-        });
-        set_sidebar_toggle(&ui.subs_toggle, false);
-        set_sidebar_toggle(&ui.queue_toggle, true);
-        split.set_max_sidebar_width(100000.0);
-        split.set_sidebar_width_fraction(1.0);
-    } else if let Some((max, fraction)) = saved {
-        with(|state| state.sidebar_widths = None);
-        split.set_max_sidebar_width(max);
-        split.set_sidebar_width_fraction(fraction);
-    }
-
-    if let Some(content) = split.content() {
-        content.set_visible(!immersive);
-    }
-    ui.queue_header.set_visible(!immersive);
-    ui.queue_handle.set_visible(!immersive);
-    ui.queue_scroll.set_visible(!immersive);
 }
 
 /// The window left or entered fullscreen, maybe on its own, for instance from the compositor.
 pub fn fullscreen_changed() {
     let ui = ui::get();
-    let window = video_window(&ui);
-    if ui.popout.borrow().is_some() {
+    let fullscreen = video_window(&ui).fullscreen.get();
+    if ui.popout.get() {
         // A window with only the video in it is fullscreen for the video.
-        ui.fullscreen.set(window.is_fullscreen());
-    } else if !window.is_fullscreen() {
+        ui.fullscreen.set(fullscreen);
+    } else if !fullscreen {
         // The window leaving fullscreen takes the video out of it too, while the window entering
         // it on its own leaves the video where it was.
         ui.fullscreen.set(false);
@@ -3555,10 +3139,6 @@ pub fn tick() {
     if ui.player.id().is_none() {
         return;
     }
-    if ui.shortcuts.is_visible() {
-        fit_shortcuts(&ui);
-    }
-
     let (position, duration) = (ui.player.position(), ui.player.duration());
     if duration > 0.0 {
         let id = ui.player.id();
@@ -3579,10 +3159,7 @@ pub fn tick() {
         with(|state| state.chapter_stop = None);
         ui.player.set_paused(true);
     }
-    if ui.sponsor_spans.borrow().0 != duration {
-        ui.sponsor_spans.borrow_mut().0 = duration;
-        ui.seek_marks.queue_draw();
-    }
+    ui.duration.set(duration);
     ui.time_label.set_text(&format!(
         "{} / {}",
         format::duration(position),
@@ -3598,14 +3175,10 @@ pub fn tick() {
         }
     }
     // Don't fight the user dragging the slider.
-    if duration > 0.0 && !ui.seek.state_flags().contains(gtk::StateFlags::ACTIVE) {
-        ui.seek.set_value(position / duration);
+    if duration > 0.0 && !ui.seeking.get() {
+        ui.seek.set(position / duration);
     }
-    ui.play_button.set_icon_name(if ui.player.is_paused() {
-        "media-playback-start-symbolic"
-    } else {
-        "media-playback-pause-symbolic"
-    });
+    ui.paused.set(ui.player.is_paused());
 
     ui.player.add_pending_captions();
     refresh_captions();
@@ -3649,7 +3222,7 @@ pub fn remote_status() -> crate::remote::Status {
     let ui = ui::get();
     let paused = is_paused();
     let (position, duration) = (ui.player.position(), ui.player.duration());
-    let (volume, speed) = (ui.volume_scale.value(), ui::current_speed());
+    let (volume, speed) = (ui.volume.get(), ui::current_speed());
     let (captions, caption) = {
         let (tracks, selected) = &*ui.caption_tracks.borrow();
         (
@@ -3731,11 +3304,11 @@ pub fn remote_status() -> crate::remote::Status {
 
 /// Sets the volume from 0 to 1, as the slider of the player does.
 pub fn remote_volume(volume: f64) {
-    ui::get().volume_scale.set_value(volume.clamp(0.0, 1.0));
+    ui::select_volume(volume.clamp(0.0, 1.0));
 }
 
 pub fn remote_volume_by(change: f64) {
-    remote_volume(ui::get().volume_scale.value() + change);
+    remote_volume(ui::get().volume.get() + change);
 }
 
 pub fn remote_speed(speed: f64) {
@@ -3825,54 +3398,9 @@ pub fn play_now(entry: Entry) {
     play(entry);
 }
 
-thread_local! {
-    /// The "add to queue" buttons of the listings, which are disabled for the videos in the queue.
-    static QUEUE_BUTTONS: RefCell<Vec<QueueButton>> = const { RefCell::new(Vec::new()) };
-}
-
-struct QueueButton {
-    button: glib::WeakRef<gtk::Button>,
-    /// Whether the button would be enabled if the video wasn't in the queue.
-    usable: bool,
-    /// The id of the video the button is for now, listings recycle their rows.
-    id: Box<dyn Fn() -> Option<String>>,
-}
-
-/// Keeps `button` disabled while the video it is for is in the queue.
-pub fn track_queue_button(
-    button: &gtk::Button,
-    usable: bool,
-    id: impl Fn() -> Option<String> + 'static,
-) {
-    QUEUE_BUTTONS.with(|buttons| {
-        buttons.borrow_mut().push(QueueButton {
-            button: button.downgrade(),
-            usable,
-            id: Box::new(id),
-        })
-    });
-    sync_queue_buttons();
-}
-
-pub fn sync_queue_buttons() {
-    let queued: Vec<String> = with(|state| {
-        state
-            .queue
-            .iter()
-            .map(|item| item.entry.id.clone())
-            .collect()
-    });
-    let locked = profile::ultra_strict();
-    QUEUE_BUTTONS.with(|buttons| {
-        buttons.borrow_mut().retain(|tracked| {
-            let Some(button) = tracked.button.upgrade() else {
-                return false;
-            };
-            let queued = (tracked.id)().is_some_and(|id| queued.contains(&id));
-            button.set_sensitive(tracked.usable && !queued && !locked);
-            true
-        })
-    });
+/// Whether the video can be added to the queue from the desktop.
+pub fn can_queue(id: &str) -> bool {
+    !profile::ultra_strict() && with(|state| state.queue.iter().all(|item| item.entry.id != id))
 }
 
 pub fn queue_add(entry: Entry) {
@@ -3959,7 +3487,7 @@ fn retitle(original: &Entry) -> bool {
     })
 }
 
-fn queue_remove(id: &str) {
+pub fn queue_remove(id: &str) {
     crate::log::info!("removing {id} from the queue");
     // Taking out the video playing stops it first, as the stop button does.
     if playing_id().as_deref() == Some(id) {
@@ -4050,7 +3578,7 @@ fn record_watched(entry: &Entry) {
     suggestions::watched(&entry.id);
     remove_suggestion(&entry.id);
     suggest_next();
-    ui::refresh_watched();
+    refresh_queue();
 }
 
 /// Takes the video out of the queue if it was played through.
@@ -4076,25 +3604,21 @@ fn drop_watched(id: &str) {
     }
 }
 
-pub const CLEAR_QUEUE_LABEL: &str = "Clear queue";
-const CONFIRM_CLEAR_QUEUE_LABEL: &str = "Confirm clearing the queue?";
-
 /// Needs two clicks: the first asks for confirmation, which lapses after a few seconds.
 /// The video playing stays in the queue.
 pub fn clear_queue() {
     if locked_by_remote() {
         return;
     }
-    let button = &ui::get().clear_queue;
-    if button.label().as_deref() != Some(CONFIRM_CLEAR_QUEUE_LABEL) {
-        button.set_label(CONFIRM_CLEAR_QUEUE_LABEL);
-        glib::timeout_add_seconds_local_once(5, || {
-            ui::get().clear_queue.set_label(CLEAR_QUEUE_LABEL);
+    let clearing = &ui::get().clearing_queue;
+    if !clearing.replace(true) {
+        app::after(Duration::from_secs(5), || {
+            ui::get().clearing_queue.set(false);
         });
         return;
     }
 
-    button.set_label(CLEAR_QUEUE_LABEL);
+    clearing.set(false);
     let playing = playing_id();
     let ids: Vec<String> = with(|state| {
         state
@@ -4178,8 +3702,7 @@ fn queue_status(state: &State, item: &QueueItem) -> String {
     }
 }
 
-/// Updates the subtitle of one row, so that the others aren't rebuilt under the pointer while
-/// hovering or dragging.
+/// Updates the subtitle of one row.
 fn refresh_queue_status(id: &str) {
     let ui = ui::get();
     let Some(status) = with(|state| {
@@ -4189,20 +3712,14 @@ fn refresh_queue_status(id: &str) {
         return;
     };
 
-    let playing = playing_id();
-    let mut child = ui.queue_list.first_child();
-    while let Some(row) = child {
-        if row.widget_name() == id {
-            if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
-                let subtitle = queue_subtitle(id, status, playing.as_deref());
-                // The clock calls this all the time, most of them change nothing.
-                if row.subtitle().as_deref() != Some(subtitle.as_str()) {
-                    row.set_subtitle(&subtitle);
-                }
-            }
-            return;
-        }
-        child = row.next_sibling();
+    let status = queue_subtitle(id, status, playing_id().as_deref());
+    if let Some(row) = ui
+        .queue
+        .borrow_mut()
+        .iter_mut()
+        .find(|row| row.entry.id == id)
+    {
+        row.status = status;
     }
 }
 
@@ -4218,19 +3735,12 @@ fn queue_subtitle(id: &str, status: String, playing: Option<&str>) -> String {
 }
 
 /// The video chosen to play, which may still be downloading, unlike the one loaded in the player.
-fn playing_id() -> Option<String> {
+pub fn playing_id() -> Option<String> {
     with(|state| state.playing.as_ref().map(|entry| entry.id.clone()))
 }
 
 pub fn refresh_queue() {
-    sync_queue_buttons();
-    let ui = ui::get();
-    while let Some(row) = ui.queue_list.first_child() {
-        ui.queue_list.remove(&row);
-    }
-
     let playing = playing_id();
-    let locked = profile::ultra_strict();
     let items: Vec<(Entry, String)> = with(|state| {
         state
             .queue
@@ -4238,114 +3748,17 @@ pub fn refresh_queue() {
             .map(|item| (item.entry.clone(), queue_status(state, item)))
             .collect()
     });
-
-    if items.is_empty() {
-        ui.queue_list.append(
-            &gtk::Label::builder()
-                .label("The queue is empty")
-                .css_classes(["dim-label"])
-                .margin_top(24)
-                .build(),
-        );
-    }
-
-    for (entry, status) in items {
-        let is_playing = playing.as_deref() == Some(&entry.id);
-
-        let row = adw::ActionRow::builder()
-            .title(&entry.title)
-            .tooltip_text(&entry.title)
-            .subtitle(queue_subtitle(&entry.id, status, playing.as_deref()))
-            .title_lines(2)
-            .use_markup(false)
-            .activatable(true)
-            .name(&entry.id)
-            .build();
-        row.connect_activated({
-            let entry = entry.clone();
-            move |_| open_video(entry.clone())
-        });
-
-        let play = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Play")
-            .valign(gtk::Align::Center)
-            .sensitive(!is_playing && !locked && video_allowed(&entry))
-            .css_classes(["flat", "circular"])
-            .build();
-        play.connect_clicked({
-            let entry = entry.clone();
-            move |_| self::play(entry.clone())
-        });
-        row.add_prefix(&play);
-
-        if is_playing {
-            row.add_css_class("queue-playing");
-        } else if history::is_watched(&entry.id) {
-            row.add_css_class("dim-label");
-        }
-
-        let remove = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("window-close-symbolic")
-            .tooltip_text(if is_playing {
-                "Stop and remove from the queue"
-            } else {
-                "Remove from the queue"
-            })
-            .valign(gtk::Align::Center)
-            .visible(!locked)
-            .css_classes(["flat", "circular"])
-            .build();
-        remove.connect_clicked({
-            let id = entry.id.clone();
-            move |_| queue_remove(&id)
-        });
-        row.add_suffix(&remove);
-
-        if locked {
-            ui.queue_list.append(&row);
-            continue;
-        }
-
-        // Dragging a row onto another one moves it to that place.
-        let source = gtk::DragSource::new();
-        source.set_actions(gdk::DragAction::MOVE);
-        source.connect_prepare({
-            let id = entry.id.clone();
-            move |_, _, _| Some(gdk::ContentProvider::for_value(&id.to_value()))
-        });
-        source.connect_drag_begin({
-            let row = row.clone();
-            move |source, _| {
-                let paintable = gtk::WidgetPaintable::new(Some(&row));
-                source.set_icon(Some(&paintable), 0, 0);
-            }
-        });
-        row.add_controller(source);
-
-        let target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
-        target.connect_drop({
-            let id = entry.id.clone();
-            move |_, value, _, _| match value.get::<String>() {
-                Ok(dragged) => {
-                    // The list is rebuilt, not while the drag is still ending.
-                    let id = id.clone();
-                    glib::idle_add_local_once(move || queue_move(&dragged, &id));
-                    true
-                }
-                Err(_) => false,
-            }
-        });
-        row.add_controller(target);
-
-        ui.queue_list.append(&row);
-    }
+    *ui::get().queue.borrow_mut() = items
+        .into_iter()
+        .map(|(entry, status)| QueueRow {
+            status: queue_subtitle(&entry.id, status, playing.as_deref()),
+            entry,
+        })
+        .collect();
 }
 
 /// Moves a video of the queue to the place of another one.
-fn queue_move(id: &str, onto: &str) {
+pub fn queue_move(id: &str, onto: &str) {
     let moved = with(|state| {
         let from = state.queue.iter().position(|item| item.entry.id == id)?;
         let to = state.queue.iter().position(|item| item.entry.id == onto)?;
@@ -4382,46 +3795,56 @@ pub fn remote_queue_shift(id: &str, direction: i32) {
 
 // Sidebars
 
-/// Opens or closes a sidebar from code, which is not the user's choice to remember.
-fn set_sidebar_toggle(toggle: &gtk::ToggleButton, open: bool) {
-    let ui = ui::get();
-    ui.syncing.set(true);
-    toggle.set_active(open);
-    ui.syncing.set(false);
-}
-
-/// Opens the sidebars that were open last time, and remembers when the user changes them.
+/// Opens the sidebars that were open last time.
 fn restore_sidebars() {
     let ui = ui::get();
     let saved = state::get();
-    set_sidebar_toggle(&ui.queue_toggle, saved.queue_sidebar_open);
-    set_sidebar_toggle(&ui.subs_toggle, saved.subscriptions_sidebar_open);
+    ui.queue_toggle.set_active(saved.queue_sidebar_open);
+    ui.subs_toggle
+        .set_active(saved.subscriptions_sidebar_open && !profile::restricted());
     let [docked, floating] = ui.queue_fractions.get();
+    let fraction = |saved: Option<f64>, usual| saved.map_or(usual, |fraction| fraction as f32);
     ui.queue_fractions.set([
-        saved.queue_sidebar_fraction.unwrap_or(docked),
-        saved.queue_overlay_fraction.unwrap_or(floating),
+        fraction(saved.queue_sidebar_fraction, docked),
+        fraction(saved.queue_overlay_fraction, floating),
     ]);
+}
 
-    let remember = |toggle: &gtk::ToggleButton, change: fn(&mut state::State, bool)| {
-        toggle.connect_toggled(move |toggle| {
-            if !ui::get().syncing.get()
-                && let Err(error) = state::update(|state| change(state, toggle.is_active()))
-            {
-                crate::log::warning!("Cannot write the state: {error}");
-            }
-        });
-    };
-    remember(&ui.queue_toggle, |state, open| {
+/// Opens or closes a sidebar for the user, which is remembered.
+fn toggle_sidebar(toggle: &Part, change: fn(&mut state::State, bool)) {
+    let open = !toggle.is_active();
+    toggle.set_active(open);
+    if let Err(error) = state::update(|state| change(state, open)) {
+        crate::log::warning!("Cannot write the state: {error}");
+    }
+}
+
+pub fn toggle_queue_sidebar() {
+    toggle_sidebar(&ui::get().queue_toggle, |state, open| {
         state.queue_sidebar_open = open
     });
-    remember(&ui.subs_toggle, |state, open| {
+}
+
+pub fn toggle_library_sidebar() {
+    toggle_sidebar(&ui::get().subs_toggle, |state, open| {
         state.subscriptions_sidebar_open = open
     });
 }
 
+/// Remembers how wide the queue sidebar was made.
+pub fn remember_queue_width() {
+    let [docked, floating] = ui::get().queue_fractions.get();
+    if let Err(error) = state::update(|state| {
+        state.queue_sidebar_fraction = Some(docked.into());
+        state.queue_overlay_fraction = Some(floating.into());
+    }) {
+        crate::log::warning!("Cannot write the state: {error}");
+    }
+}
+
 // Subscriptions
 
-fn unsubscribe(id: &str) {
+pub fn unsubscribe(id: &str) {
     crate::log::info!("unsubscribing from {id}");
     if let Err(error) = subscriptions::unsubscribe(id) {
         toast(&format!("Could not save the subscriptions: {error}"));
@@ -4465,28 +3888,21 @@ pub fn toggle_subscription() {
 
 /// Subscribes to the channels of a file exported from elsewhere (see `subscriptions::parse_import`).
 pub fn import_subscriptions() {
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("Subscriptions (CSV, JSON, FreeTube)"));
-    for pattern in ["*.csv", "*.json", "*.db"] {
-        filter.add_pattern(pattern);
+    let options = rune::FileDialogOptions {
+        title: "Import Subscriptions".to_string(),
+        ..Default::default()
     }
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&filter);
-    filters.append(&all);
-    let dialog = gtk::FileDialog::builder()
-        .title("Import Subscriptions")
-        .modal(true)
-        .filters(&filters)
-        .default_filter(&filter)
-        .build();
-    dialog.open(Some(&ui::get().window), gio::Cancellable::NONE, |result| {
-        // Closing the dialog is an error too, and nothing to complain about.
-        if let Some(path) = result.ok().and_then(|file| file.path()) {
-            import_subscriptions_from(&path);
-        }
+    .filter(
+        "Subscriptions (CSV, JSON, FreeTube)",
+        &["csv", "json", "db"],
+    )
+    .filter("All files", &["*"]);
+    app::later(move |_, tx| {
+        tx.open_file(options, |_: &mut app::App, answer, _| match answer {
+            Ok(Some(path)) => import_subscriptions_from(&path),
+            Ok(None) => {}
+            Err(error) => toast(&format!("Could not ask for the file: {error}")),
+        });
     });
 }
 
@@ -4668,67 +4084,14 @@ fn update_subscribe_button() {
     ui.subscribe_button.set_visible(state.is_some());
     if let Some((subscribed, on, off)) = state {
         ui.subscribe_button
-            .set_label(if subscribed { on } else { off });
-        if subscribed {
-            ui.subscribe_button.remove_css_class("suggested-action");
-        } else {
-            ui.subscribe_button.add_css_class("suggested-action");
-        }
+            .set_text(if subscribed { on } else { off });
+        ui.subscribe_button.set_active(subscribed);
     }
 }
 
 /// Fills the sidebar.
 fn refresh_subscriptions() {
-    let ui = ui::get();
-    while let Some(row) = ui.subscriptions_list.first_child() {
-        ui.subscriptions_list.remove(&row);
-    }
-
-    let list = subscriptions::list();
-    if list.is_empty() {
-        ui.subscriptions_list.append(
-            &gtk::Label::builder()
-                .label("No subscriptions yet.")
-                .justify(gtk::Justification::Center)
-                .css_classes(["dim-label"])
-                .margin_top(24)
-                .margin_start(12)
-                .margin_end(12)
-                .build(),
-        );
-    }
-
-    for subscription in list {
-        let row = adw::ActionRow::builder()
-            .title(&subscription.name)
-            .title_lines(1)
-            .use_markup(false)
-            .activatable(true)
-            .cursor(&crate::ui::pointer())
-            .build();
-        let avatar = adw::Avatar::new(32, Some(&subscription.name), true);
-        channel_avatar(&subscription.id, &avatar);
-        row.add_prefix(&avatar);
-        row.connect_activated({
-            let subscription = subscription.clone();
-            move |_| open_channel(&subscription.id, &subscription.name)
-        });
-
-        let remove = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("window-close-symbolic")
-            .tooltip_text("Unsubscribe")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        remove.connect_clicked({
-            let id = subscription.id.clone();
-            move |_| unsubscribe(&id)
-        });
-        row.add_suffix(&remove);
-
-        ui.subscriptions_list.append(&row);
-    }
+    *ui::get().subscriptions.borrow_mut() = subscriptions::list();
 }
 
 /// The language the titles of a channel are asked for in: the one the user chose for it, or the
@@ -4761,27 +4124,23 @@ fn show_channel_language(id: &str) {
     };
     let selected = chosen
         .and_then(|code| settings::YOUTUBE_LANGUAGES.iter().position(|c| *c == code))
-        .map_or(0, |index| index as u32 + 1);
-    ui.syncing.set(true);
-    ui.channel_language_model.splice(0, 1, &[original.as_str()]);
+        .map_or(0, |index| index + 1);
+    ui.channel_language_choice.set_label(0, original);
     ui.channel_language_choice.set_selected(selected);
-    ui.syncing.set(false);
     // Only the one in charge of the restricted mode gets to change it.
-    ui.channel_language_choice
-        .set_sensitive(!profile::restricted());
+    ui.channel_language.set_sensitive(!profile::restricted());
     ui.channel_language.set_visible(true);
-    update_details(&ui);
 }
 
 /// The language at `index` of the choice was chosen for the titles of the channel shown, the
 /// original one at 0. They are all asked for again in it.
-pub fn channel_language_chosen(index: u32) {
+pub fn channel_language_chosen(index: usize) {
     let Page::Channel { id, .. } = current() else {
         return;
     };
     let language = index
         .checked_sub(1)
-        .and_then(|index| settings::YOUTUBE_LANGUAGES.get(index as usize))
+        .and_then(|index| settings::YOUTUBE_LANGUAGES.get(index))
         .map(|code| code.to_string());
     if channels::chosen_language(&id) == language {
         return;
@@ -4869,16 +4228,18 @@ fn show_feed() {
     let subscribed = !subscriptions::list().is_empty();
     let social = settings::get().show_social;
     if !subscribed && !social {
-        ui.controls.home.set_visible_child_name("open");
+        ui.controls.home.show("open");
         return;
     }
-    ui.controls.home.set_visible_child_name("feed");
-    update_feed_tabs(&ui);
+    ui.controls.home.show("feed");
     if !subscribed {
         // The recommendations are all there is to show.
-        ui.feed_tabs.set_visible_child_name("recommendations");
+        ui.feed_tabs.show("recommendations");
         feed_tab_changed();
         return;
+    }
+    if !social && ui.feed_tabs.shown() == "recommendations" {
+        ui.feed_tabs.show("latest");
     }
 
     // The feed is made of channel videos, which the settings may leave the Shorts out of.
@@ -4889,8 +4250,7 @@ fn show_feed() {
         .collect();
     let ids: Vec<String> = feed.iter().map(|entry| entry.id.clone()).collect();
     if with(|state| std::mem::replace(&mut state.feed_ids, ids.clone())) != ids {
-        ui.feed_store.remove_all();
-        append_to(&ui.feed_store, &feed);
+        *ui.feed_store.borrow_mut() = feed;
     }
     feed_tab_changed();
 }
@@ -4916,7 +4276,7 @@ fn remove_suggestion(id: &str) {
         Some(position)
     });
     if let Some(position) = position {
-        ui.suggestions_store.remove(position as u32);
+        ui.suggestions_store.borrow_mut().remove(position);
     }
 }
 
@@ -4929,19 +4289,18 @@ pub fn dismiss_suggestion(id: &str) {
 /// The tab of the home page changed, or what it shows did.
 pub fn feed_tab_changed() {
     let ui = ui::get();
-    match ui.feed_tabs.visible_child_name().as_deref() {
-        Some("suggestions") => {
+    match ui.feed_tabs.shown() {
+        "suggestions" => {
             let ranked: Vec<Entry> = suggestions::ranked()
                 .into_iter()
                 .filter(|entry| !muted::hides(entry))
                 .collect();
             let ids: Vec<String> = ranked.iter().map(|entry| entry.id.clone()).collect();
             if with(|state| std::mem::replace(&mut state.suggestion_ids, ids.clone())) != ids {
-                ui.suggestions_store.remove_all();
-                append_to(&ui.suggestions_store, &ranked);
+                *ui.suggestions_store.borrow_mut() = ranked;
             }
         }
-        Some("recommendations") => show_recommendations(&ui),
+        "recommendations" => show_recommendations(&ui),
         _ => {}
     }
     update_feed_status();
@@ -4950,18 +4309,17 @@ pub fn feed_tab_changed() {
 /// The category the menu over the recommendations picks, if not all of them.
 fn recommendation_category(ui: &Ui) -> Option<String> {
     // The first item is all of them.
-    (ui.recommendation_category.selected() as usize)
+    ui.recommendation_filter
+        .menu
+        .as_ref()?
+        .selected()
         .checked_sub(1)
         .and_then(|at| with(|state| state.recommendation_categories.get(at).cloned()))
         .map(|(category, _)| category)
 }
 
 /// Puts the categories in the menu, keeping it on the one it had picked while that's still there.
-fn fill_category_menu(
-    dropdown: &gtk::DropDown,
-    categories: Vec<(String, usize)>,
-    picked: Option<&String>,
-) {
+fn fill_category_menu(ui: &Ui, categories: Vec<(String, usize)>, picked: Option<&String>) {
     if with(|state| state.recommendation_categories == categories) {
         return;
     }
@@ -4971,7 +4329,6 @@ fn fill_category_menu(
             .iter()
             .map(|(category, count)| format!("{category} ({count})")),
     );
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let at = picked
         .and_then(|picked| {
             categories
@@ -4980,8 +4337,10 @@ fn fill_category_menu(
         })
         .map_or(0, |at| at + 1);
     with(|state| state.recommendation_categories = categories);
-    dropdown.set_model(Some(&gtk::StringList::new(&names)));
-    dropdown.set_selected(at as u32);
+    if let Some(menu) = &ui.recommendation_filter.menu {
+        menu.set_labels(names);
+        menu.set_selected(at);
+    }
 }
 
 /// Shows the recommendations the filter over them lets through.
@@ -4991,14 +4350,7 @@ fn show_recommendations(ui: &Ui) {
         .filter(|video| !muted::hides(&video.entry))
         .collect();
     let picked = recommendation_category(ui);
-    with(|state| state.filling_recommendation_filters = true);
-    fill_category_menu(
-        &ui.recommendation_category,
-        social::categories(&videos),
-        picked.as_ref(),
-    );
-    with(|state| state.filling_recommendation_filters = false);
-    ui.recommendation_filter.refresh();
+    fill_category_menu(ui, social::categories(&videos), picked.as_ref());
 
     // What was picked may be gone.
     let in_category = social::in_category(&videos, recommendation_category(ui).as_deref());
@@ -5009,17 +4361,13 @@ fn show_recommendations(ui: &Ui) {
     let ids: Vec<String> = shown.iter().map(|entry| entry.id.clone()).collect();
     with(|state| state.recommendation_counts = (shown.len(), videos.len()));
     if with(|state| std::mem::replace(&mut state.recommendation_ids, ids.clone())) != ids {
-        ui.recommendations_store.remove_all();
-        append_to(&ui.recommendations_store, &shown);
-        ui.recommendations_scroll.vadjustment().set_value(0.0);
+        *ui.recommendations_store.borrow_mut() = shown;
+        ui.scroller("scroll-recommendations").scroll_to(0.0);
     }
 }
 
 /// The filter over the recommendations changed.
 pub fn recommendation_filter_changed() {
-    if with(|state| state.filling_recommendation_filters) {
-        return;
-    }
     show_recommendations(&ui::get());
     update_feed_status();
 }
@@ -5034,28 +4382,19 @@ pub fn pick_recommendation_label(label: &str, hashtag: bool) {
     }
     let categories = with(|state| state.recommendation_categories.clone());
     if let Some(at) = categories.iter().position(|(name, _)| name == label) {
-        ui.recommendation_category.set_selected(at as u32 + 1);
+        if let Some(menu) = &ui.recommendation_filter.menu {
+            menu.set_selected(at + 1);
+        }
+        recommendation_filter_changed();
     }
 }
 
 /// Shows or hides what goes with the social recommendations, and syncs them if they're shown.
 fn social_changed(show: bool) {
-    let ui = ui::get();
-    let page = |name: &str| {
-        ui.feed_tabs
-            .child_by_name(name)
-            .map(|child| ui.feed_tabs.page(&child))
-    };
-    if let Some(suggestions) = page("suggestions") {
-        suggestions.set_title(if show {
-            "YouTube Suggestions"
-        } else {
-            "Suggestions"
-        });
+    let page = &ui::get().settings_page;
+    if page.shown() == "social" && !show {
+        page.show("general");
     }
-    update_feed_tabs(&ui);
-    crate::preferences::show_social(show);
-    ui.following.set_visible(show);
     update_subscribe_button();
     if show {
         if let Err(error) = social::ensure_follows() {
@@ -5070,24 +4409,27 @@ fn social_changed(show: bool) {
     }
 }
 
-/// Shows the tabs of the home page there is something for: the subscriptions' ones with
-/// subscriptions, the recommendations with the social recommendations turned on.
-fn update_feed_tabs(ui: &Ui) {
-    let subscribed = !subscriptions::list().is_empty();
+/// The tabs of the home page there is something for: the subscriptions' ones with subscriptions,
+/// the recommendations with the social recommendations turned on.
+pub fn feed_tabs() -> Vec<(&'static str, &'static str)> {
+    let subscribed = !ui::get().subscriptions.borrow().is_empty();
     let social = settings::get().show_social;
-    let mut shown = 0;
-    for (name, visible) in [
-        ("latest", subscribed),
-        ("suggestions", subscribed),
-        ("recommendations", social),
-    ] {
-        if let Some(child) = ui.feed_tabs.child_by_name(name) {
-            ui.feed_tabs.page(&child).set_visible(visible);
-        }
-        shown += visible as usize;
+    let mut tabs = Vec::new();
+    if subscribed {
+        tabs.push(("latest", "Subscriptions Feed"));
+        tabs.push((
+            "suggestions",
+            if social {
+                "YouTube Suggestions"
+            } else {
+                "Suggestions"
+            },
+        ));
     }
-    // A single tab needs no switching.
-    ui.feed_switcher.set_visible(shown > 1);
+    if social {
+        tabs.push(("recommendations", "Recommendations"));
+    }
+    tabs
 }
 
 /// Asks for the new recommendations of the people followed who are due a sync.
@@ -5104,56 +4446,25 @@ fn social_sync() {
 /// Fills the list of the people followed in the sidebar, and asks for the profiles not asked for
 /// yet.
 fn refresh_following() {
-    let ui = ui::get();
-    while let Some(row) = ui.following_list.first_child() {
-        ui.following_list.remove(&row);
-    }
     if !settings::get().show_social {
+        ui::get().following.borrow_mut().clear();
         return;
     }
-
-    let follows = social::follows();
-    if follows.is_empty() {
-        ui.following_list.append(
-            &gtk::Label::builder()
-                .label("Nobody followed yet.")
-                .justify(gtk::Justification::Center)
-                .css_classes(["dim-label"])
-                .margin_top(12)
-                .margin_bottom(12)
-                .build(),
-        );
-    }
-    for pubkey in follows {
+    let mut people = Vec::new();
+    for pubkey in social::follows() {
         let hex = pubkey.to_hex();
-        let person = social::profile(pubkey);
-        let name = person.render_name();
-        let row = adw::ActionRow::builder()
-            .title(&name)
-            .title_lines(1)
-            .use_markup(false)
-            .tooltip_text(pubkey.to_npub())
-            .activatable(true)
-            .cursor(&crate::ui::pointer())
-            .build();
-        row.connect_activated({
-            let hex = hex.clone();
-            move |_| open_person(&hex)
-        });
-        let avatar = adw::Avatar::new(32, Some(&name), true);
-        let (picture, request) = with(|state| {
-            (
-                state.social_pictures.get(&hex).cloned(),
-                state.social_profiles_requested.insert(hex.clone()),
-            )
-        });
-        avatar.set_custom_image(picture.as_ref());
-        row.add_prefix(&avatar);
-        ui.following_list.append(&row);
-        if request {
-            send(Request::SocialProfile { pubkey: hex });
+        if with(|state| state.social_profiles_requested.insert(hex.clone())) {
+            send(Request::SocialProfile {
+                pubkey: hex.clone(),
+            });
         }
+        people.push(Person {
+            npub: pubkey.to_npub(),
+            name: social::profile(pubkey).render_name(),
+            pubkey: hex,
+        });
     }
+    *ui::get().following.borrow_mut() = people;
 }
 
 pub fn open_person(pubkey: &str) {
@@ -5181,13 +4492,13 @@ fn show_person_again() {
 /// recommend, all from what the syncs saved.
 fn show_person(key: String, hex: &str) {
     let ui = ui::get();
-    ui.stack.set_visible_child_name("results");
-    ui.store.remove_all();
+    ui.stack.show("results");
+    ui.store.borrow_mut().clear();
     show_channel_results(&[]);
     let Ok(pubkey) = hex.parse::<ritualistic::PubKey>() else {
         ui.channel_header.set_visible(false);
-        ui.channel_link.set(None);
-        ui.results_status.set_text("Not a valid public key");
+        ui.channel_link.set_visible(false);
+        set_results_status("Not a valid public key");
         return;
     };
 
@@ -5195,13 +4506,9 @@ fn show_person(key: String, hex: &str) {
     let name = person.render_name();
     ui.channel_header.set_visible(true);
     ui.channel_title.set_text(&name);
-    ui.channel_avatar.set_text(Some(&name));
-    ui.channel_avatar.set_visible(true);
-    ui.channel_avatar.set_widget_name(hex);
-    let picture = with(|state| state.social_pictures.get(hex).cloned());
-    ui.channel_avatar.set_custom_image(picture.as_ref());
+    ui.channel_avatar.set(hex, &name);
     ui.channel_entry.set_visible(false);
-    ui.channel_link.set(Some(&pubkey.to_npub()));
+    set_link(&pubkey.to_npub());
     let looked_up = with(|state| state.social_relay_lists.contains_key(hex));
     fill_person_details(
         &ui,
@@ -5248,38 +4555,14 @@ fn show_person(key: String, hex: &str) {
 }
 
 /// Empties what the page says about the channel or person shown.
-fn clear_about(ui: &ui::Ui) {
+fn clear_about(ui: &Ui) {
     ui.page_about.set_visible(false);
-    while let Some(child) = ui.page_facts.first_child() {
-        ui.page_facts.remove(&child);
-    }
+    ui.page_facts.borrow_mut().clear();
 }
 
-/// Shows the details only when there is something in them.
-fn update_details(ui: &ui::Ui) {
-    let any = ui.channel_link.row.is_visible()
-        || ui.page_about.is_visible()
-        || ui.channel_language.is_visible()
-        || ui.page_facts.first_child().is_some();
-    ui.page_details.set_visible(any);
-    ui.page_details_toggle.set_visible(any);
-}
-
-fn set_about(ui: &ui::Ui, text: &str) {
+fn set_about(ui: &Ui, text: &str) {
     ui.page_about.set_text(text);
     ui.page_about.set_visible(!text.is_empty());
-}
-
-fn fact_label(text: &str) -> gtk::Label {
-    gtk::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .selectable(true)
-        .focusable(false)
-        .css_classes(["dim-label"])
-        .build()
 }
 
 /// Shows what the channel says about itself, now if we have it or when it arrives.
@@ -5306,10 +4589,11 @@ fn fill_channel_about(about: &crate::fetch::ChannelAbout) {
         && ui.channel_title.text().is_empty()
     {
         ui.channel_title.set_text(name);
-        ui.channel_avatar.set_text(Some(name));
+        *ui.channel_avatar.name.borrow_mut() = name.to_string();
     }
     set_about(&ui, about.description.trim());
 
+    let mut page_facts = ui.page_facts.borrow_mut();
     let mut facts = Vec::new();
     if let Some(handle) = &about.handle {
         facts.push(handle.clone());
@@ -5321,19 +4605,17 @@ fn fill_channel_about(about: &crate::fetch::ChannelAbout) {
         facts.push("Verified".to_string());
     }
     if !facts.is_empty() {
-        ui.page_facts.append(&fact_label(&facts.join("   ")));
+        page_facts.push(Fact::Text(facts.join("   ")));
     }
     if !about.tags.is_empty() {
-        ui.page_facts
-            .append(&fact_label(&format!("Tags: {}", about.tags.join(", "))));
+        page_facts.push(Fact::Text(format!("Tags: {}", about.tags.join(", "))));
     }
-    update_details(&ui);
 }
 
 /// Puts what the metadata says on the page, and the public key and the relays in the details.
 /// Without `relays`, `looked_up` tells whether the indexers were asked for them already.
 fn fill_person_details(
-    ui: &ui::Ui,
+    ui: &Ui,
     pubkey: ritualistic::PubKey,
     metadata: &ritualistic::Metadata,
     relays: Option<Vec<(String, Option<String>)>>,
@@ -5352,36 +4634,24 @@ fn fill_person_details(
         .collect();
     set_about(ui, &about.join("\n"));
 
-    let facts: Vec<String> = [
+    let mut facts = ui.page_facts.borrow_mut();
+    for (name, value) in [
         ("Address", given(&metadata.nip05)),
         ("Website", given(&metadata.website)),
         ("Lightning", given(&metadata.lud16)),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| {
-        let value = glib::markup_escape_text(value?);
-        Some(if name == "Website" {
-            format!("{name}: <a href=\"{value}\">{value}</a>")
+    ] {
+        let Some(value) = value else { continue };
+        facts.push(if name == "Website" {
+            Fact::Link {
+                name: name.to_string(),
+                url: value.to_string(),
+            }
         } else {
-            format!("{name}: {value}")
-        })
-    })
-    .collect();
-    if !facts.is_empty() {
-        let facts_label = fact_label("");
-        facts_label.set_markup(&facts.join("   "));
-        ui.page_facts.append(&facts_label);
+            Fact::Text(format!("{name}: {value}"))
+        });
     }
-    ui.page_facts
-        .append(&fact_label(&format!("Public key: {}", pubkey.to_hex())));
-
-    let heading = gtk::Label::builder()
-        .label("Relays")
-        .xalign(0.0)
-        .margin_top(6)
-        .css_classes(["heading"])
-        .build();
-    ui.page_facts.append(&heading);
+    facts.push(Fact::Text(format!("Public key: {}", pubkey.to_hex())));
+    facts.push(Fact::Heading("Relays".to_string()));
     let relays = match relays {
         None if looked_up => "The indexers have no relay list of theirs, so their \
             recommendations can't be looked for."
@@ -5398,12 +4668,12 @@ fn fill_person_details(
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    ui.page_facts.append(&fact_label(&relays));
+    facts.push(Fact::Text(relays));
 }
 
 fn update_feed_status() {
     let ui = ui::get();
-    if ui.feed_tabs.visible_child_name().as_deref() == Some("recommendations") {
+    if ui.feed_tabs.shown() == "recommendations" {
         let (pending, failed, error) = social::progress();
         let (shown, total) = with(|state| state.recommendation_counts);
         let text = if pending > 0 {
@@ -5419,10 +4689,9 @@ fn update_feed_status() {
         };
         ui.feed_refresh.set_visible(false);
         ui.feed_status.set_text(&text);
-        ui.feed_status.set_tooltip_text(Some(&text));
         return;
     }
-    if ui.feed_tabs.visible_child_name().as_deref() == Some("suggestions") {
+    if ui.feed_tabs.shown() == "suggestions" {
         let (done, total) = suggestions::progress();
         let text = if done < total {
             format!("Looking for new suggestions… {done} of {total}")
@@ -5431,7 +4700,6 @@ fn update_feed_status() {
         };
         ui.feed_refresh.set_visible(false);
         ui.feed_status.set_text(&text);
-        ui.feed_status.set_tooltip_text(Some(&text));
         return;
     }
     ui.feed_refresh.set_visible(true);
@@ -5447,7 +4715,6 @@ fn update_feed_status() {
         String::new()
     };
     ui.feed_status.set_text(&text);
-    ui.feed_status.set_tooltip_text(Some(&text));
 }
 
 // History page
@@ -5455,43 +4722,27 @@ fn update_feed_status() {
 /// Shows the history from its latest video, as many as `shown` at first if it was shown before.
 fn show_history(shown: usize) {
     let ui = ui::get();
-    ui.stack.set_visible_child_name("history");
+    ui.stack.show("history");
 
-    while let Some(list) = ui.history_box.first_child() {
-        ui.history_box.remove(&list);
-    }
-    *ui.history_current.borrow_mut() = None;
+    ui.history.borrow_mut().clear();
     ui.history_empty.set_visible(false);
-    ui.history_scroll.vadjustment().set_value(0.0);
 
     with(|state| {
         state.history_offset = u64::MAX;
         state.history_done = false;
-        state.history_day = None;
         state.watched_shown = 0;
     });
     history_more(shown.max(HISTORY_PAGE));
 }
 
-/// Called as the page is scrolled (`scrolled`) or resized: reads more of the file if the end of
-/// what is shown is near, or if what is shown doesn't even fill the page.
-pub fn history_check(scrolled: bool) {
+/// Called as the page is scrolled or laid out: reads more of the file if the end of what is shown
+/// is near, or if what is shown doesn't even fill the page.
+pub fn history_check() {
     let ui = ui::get();
-    if ui.stack.visible_child_name().as_deref() != Some("history")
-        || with(|state| state.history_done)
+    if ui.stack.shown() == "history"
+        && !with(|state| state.history_done)
+        && ui.scroller("scroll-history").near_end(200.0)
     {
-        return;
-    }
-
-    let adjustment = ui.history_scroll.vadjustment();
-    let page = adjustment.page_size();
-    let bottom = adjustment.value() + page;
-    let more = if scrolled {
-        bottom >= adjustment.upper() - 200.0
-    } else {
-        page > 0.0 && adjustment.upper() <= page
-    };
-    if more {
         history_more(HISTORY_PAGE);
     }
 }
@@ -5511,34 +4762,10 @@ fn history_more(count: usize) {
         state.watched_shown += watched.len();
     });
 
+    let mut days = ui.history.borrow_mut();
     for item in watched {
-        let Ok(time) = glib::DateTime::from_unix_local(item.watched) else {
-            continue;
-        };
-        let day = time
-            .format("%Y-%m-%d")
-            .map(|day| day.to_string())
-            .unwrap_or_default();
-
-        // Each day gets a heading and a list of its own.
-        if with(|state| state.history_day.replace(day.clone())).as_deref() != Some(&day) {
-            ui.history_box.append(
-                &gtk::Label::builder()
-                    .label(day_name(&time))
-                    .xalign(0.0)
-                    .css_classes(["heading"])
-                    .build(),
-            );
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            ui.history_box.append(&list);
-            *ui.history_current.borrow_mut() = Some(list);
-        }
-        let Some(list) = ui.history_current.borrow().clone() else {
-            continue;
-        };
+        let time = clock::local(item.watched);
+        let day = time.format("%Y-%m-%d");
 
         let entry = item.entry;
         let mut subtitle = Vec::new();
@@ -5548,121 +4775,56 @@ fn history_more(count: usize) {
         if let Some(duration) = entry.duration {
             subtitle.push(format::duration(duration));
         }
-        if let Ok(clock) = time.format("%H:%M") {
-            subtitle.push(clock.to_string());
+        subtitle.push(time.format("%H:%M"));
+        let row = HistoryRow {
+            entry,
+            subtitle: subtitle.join("  ·  "),
+        };
+
+        match days.last_mut().filter(|last| last.day == day) {
+            Some(last) => last.rows.push(row),
+            None => days.push(HistoryDay {
+                name: time.day_name(),
+                day,
+                rows: vec![row],
+            }),
         }
-
-        let picture = gtk::Picture::builder()
-            .width_request(112)
-            .height_request(63)
-            .content_fit(gtk::ContentFit::Cover)
-            .valign(gtk::Align::Center)
-            .overflow(gtk::Overflow::Hidden)
-            .css_classes(["card"])
-            .build();
-        picture.set_widget_name(&entry.id);
-        picture.set_paintable(thumbnail(&entry.id, false, Some(&picture)).as_ref());
-
-        let row = adw::ActionRow::builder()
-            .title(&entry.title)
-            .tooltip_text(&entry.title)
-            .subtitle(subtitle.join("  ·  "))
-            .title_lines(2)
-            .use_markup(false)
-            .activatable(true)
-            .cursor(&crate::ui::pointer())
-            .build();
-        row.add_prefix(&picture);
-        let play = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Play")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        play.connect_clicked({
-            let entry = entry.clone();
-            move |_| play_now(entry.clone())
-        });
-        row.add_suffix(&play);
-        let delete = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("edit-delete-symbolic")
-            .tooltip_text("Remove from the history")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        delete.connect_clicked({
-            let id = entry.id.clone();
-            let row = row.clone();
-            let list = list.clone();
-            move |_| {
-                if let Err(error) = history::remove(&id) {
-                    toast(&format!("Could not write the history: {error}"));
-                    return;
-                }
-                ui::refresh_watched();
-                // The place to read on from is before the rows shown, it doesn't move.
-                list.remove(&row);
-                with(|state| state.watched_shown = state.watched_shown.saturating_sub(1));
-                if list.first_child().is_none() {
-                    let ui = ui::get();
-                    if let Some(heading) = list.prev_sibling() {
-                        ui.history_box.remove(&heading);
-                    }
-                    ui.history_box.remove(&list);
-                    if ui.history_current.borrow().as_ref() == Some(&list) {
-                        *ui.history_current.borrow_mut() = None;
-                        with(|state| state.history_day = None);
-                    }
-                    if ui.history_box.first_child().is_none() {
-                        if with(|state| state.history_done) {
-                            ui.history_empty.set_visible(true);
-                        } else {
-                            history_more(HISTORY_PAGE);
-                        }
-                    }
-                }
-            }
-        });
-        row.add_suffix(&delete);
-        row.connect_activated(move |_| open_video(entry.clone()));
-        list.append(&row);
     }
-
-    if with(|state| state.history_day.is_none()) {
-        ui.history_empty.set_visible(true);
-    }
+    ui.history_empty.set_visible(days.is_empty());
 }
 
-/// "Today", "Yesterday" or the date.
-fn day_name(time: &glib::DateTime) -> String {
-    let same_day = |other: &glib::DateTime| {
-        (time.year(), time.day_of_year()) == (other.year(), other.day_of_year())
-    };
-
-    if let Ok(now) = glib::DateTime::now_local() {
-        if same_day(&now) {
-            return "Today".to_string();
+/// Takes a video out of the history, from its page.
+pub fn history_remove(id: &str) {
+    if let Err(error) = history::remove(id) {
+        toast(&format!("Could not write the history: {error}"));
+        return;
+    }
+    refresh_queue();
+    // The place to read on from is before the rows shown, it doesn't move.
+    let ui = ui::get();
+    let empty = {
+        let mut days = ui.history.borrow_mut();
+        for day in days.iter_mut() {
+            day.rows.retain(|row| row.entry.id != id);
         }
-        if now.add_days(-1).is_ok_and(|yesterday| same_day(&yesterday)) {
-            return "Yesterday".to_string();
+        days.retain(|day| !day.rows.is_empty());
+        days.is_empty()
+    };
+    with(|state| state.watched_shown = state.watched_shown.saturating_sub(1));
+    if empty {
+        if with(|state| state.history_done) {
+            ui.history_empty.set_visible(true);
+        } else {
+            history_more(HISTORY_PAGE);
         }
     }
-    time.format("%A, %-d %B %Y")
-        .map(|name| name.to_string())
-        .unwrap_or_default()
 }
 
 // Cache page
 
 fn show_cache() {
     let ui = ui::get();
-    ui.stack.set_visible_child_name("cache");
-
-    while let Some(row) = ui.cache_list.first_child() {
-        ui.cache_list.remove(&row);
-    }
+    ui.stack.show("cache");
 
     let videos = cache::scan();
     let total: u64 = videos.iter().map(|video| video.size).sum();
@@ -5705,97 +4867,19 @@ fn show_cache() {
             subtitle.push(format::epoch_date(modified.as_secs()));
         }
 
-        let row = adw::ActionRow::builder()
-            .title(&entry.title)
-            .tooltip_text(&entry.title)
-            .subtitle(subtitle.join("  ·  "))
-            .use_markup(false)
-            .activatable(true)
-            .cursor(&crate::ui::pointer())
-            .build();
-
-        let check = gtk::CheckButton::new();
-
-        check.set_cursor(Some(&crate::ui::pointer()));
-        check.set_valign(gtk::Align::Center);
-        check.connect_toggled(|_| {
-            if !ui::get().syncing.get() {
-                update_cache_selection();
-            }
+        rows.push(CacheRow {
+            entry,
+            stem,
+            subtitle: subtitle.join("  ·  "),
+            variant,
+            selected: Cell::new(false),
         });
-        row.add_prefix(&check);
-
-        let queue = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("list-add-symbolic")
-            .tooltip_text("Add to queue")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        queue.connect_clicked({
-            let entry = entry.clone();
-            move |_| queue_add(entry.clone())
-        });
-        // Only the usual size can be queued or saved, those go by the id of the video.
-        queue.set_visible(!variant);
-        track_queue_button(&queue, true, {
-            let id = entry.id.clone();
-            move || Some(id.clone())
-        });
-        let play = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Play")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .visible(!variant)
-            .build();
-        play.connect_clicked({
-            let entry = entry.clone();
-            move |_| play_now(entry.clone())
-        });
-        row.add_suffix(&play);
-        row.add_suffix(&queue);
-
-        let save = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("document-save-symbolic")
-            .tooltip_text("Save to a collection")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        save.connect_clicked({
-            let entry = entry.clone();
-            move |_| match library::default_target() {
-                Some(collection) => save_video(entry.clone(), collection),
-                None => toast("There is no collection to save to"),
-            }
-        });
-        save.set_visible(!variant);
-        row.add_suffix(&save);
-
-        let delete = gtk::Button::builder()
-            .cursor(&crate::ui::pointer())
-            .icon_name("user-trash-symbolic")
-            .tooltip_text("Delete from the cache")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular"])
-            .build();
-        delete.connect_clicked({
-            let (entry, stem) = (entry.clone(), stem.clone());
-            move |_| confirm_delete(vec![(entry.clone(), stem.clone())])
-        });
-        row.add_suffix(&delete);
-
-        ui.cache_list.append(&row);
-        rows.push(CacheRow { entry, stem, check });
     }
 
     let count = rows.len();
     *ui.cache_rows.borrow_mut() = rows;
     ui.cache_summary
         .set_text(&format!("{count} videos · {}", format::bytes(total)));
-    update_cache_selection();
 }
 
 fn selected_cache_rows() -> Vec<(Entry, String)> {
@@ -5803,7 +4887,7 @@ fn selected_cache_rows() -> Vec<(Entry, String)> {
         .cache_rows
         .borrow()
         .iter()
-        .filter(|row| row.check.is_active())
+        .filter(|row| row.selected.get())
         .map(|row| (row.entry.clone(), row.stem.clone()))
         .collect()
 }
@@ -5817,51 +4901,26 @@ fn selected_cache_entries() -> Vec<Entry> {
         .collect()
 }
 
-fn update_cache_selection() {
-    let ui = ui::get();
-    let (selected, total) = {
-        let rows = ui.cache_rows.borrow();
-        (
-            rows.iter().filter(|row| row.check.is_active()).count(),
-            rows.len(),
-        )
-    };
-
-    ui.syncing.set(true);
-    ui.cache_select_all
-        .set_active(total > 0 && selected == total);
-    ui.cache_select_all
-        .set_inconsistent(selected > 0 && selected < total);
-    ui.syncing.set(false);
-
-    ui.cache_queue.set_sensitive(selected > 0);
-    ui.cache_save.set_sensitive(selected > 0);
-    ui.cache_delete.set_sensitive(selected > 0);
-    ui.cache_save.set_label(&if selected > 0 {
-        format!("Save {selected}")
-    } else {
-        "Save".to_string()
-    });
-    ui.cache_queue.set_label(&if selected > 0 {
-        format!("Add {selected} to queue")
-    } else {
-        "Add to queue".to_string()
-    });
-    ui.cache_delete.set_label(&if selected > 0 {
-        format!("Delete {selected}")
-    } else {
-        "Delete".to_string()
-    });
+pub fn cache_select_all(selected: bool) {
+    for row in ui::get().cache_rows.borrow().iter() {
+        row.selected.set(selected);
+    }
 }
 
-pub fn cache_select_all(selected: bool) {
-    let ui = ui::get();
-    ui.syncing.set(true);
-    for row in ui.cache_rows.borrow().iter() {
-        row.check.set_active(selected);
+pub fn cache_select(stem: &str) {
+    for row in ui::get().cache_rows.borrow().iter() {
+        if row.stem == stem {
+            row.selected.set(!row.selected.get());
+        }
     }
-    ui.syncing.set(false);
-    update_cache_selection();
+}
+
+/// Saves a downloaded video to the collection videos are saved to.
+pub fn cache_save(entry: Entry) {
+    match library::default_target() {
+        Some(collection) => save_video(entry, collection),
+        None => toast("There is no collection to save to"),
+    }
 }
 
 pub fn cache_queue_selected() {
@@ -5887,18 +4946,7 @@ pub fn cache_delete_selected() {
     confirm_delete(selected_cache_rows());
 }
 
-pub fn cache_open(index: usize) {
-    let entry = ui::get()
-        .cache_rows
-        .borrow()
-        .get(index)
-        .map(|row| row.entry.clone());
-    if let Some(entry) = entry {
-        open_video(entry);
-    }
-}
-
-fn confirm_delete(entries: Vec<(Entry, String)>) {
+pub fn confirm_delete(entries: Vec<(Entry, String)>) {
     if entries.is_empty() {
         return;
     }
@@ -5914,20 +4962,9 @@ fn confirm_delete(entries: Vec<(Entry, String)>) {
         ),
     };
 
-    let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
-    dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
-    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    dialog.choose(
-        Some(&ui::get().window),
-        gio::Cancellable::NONE,
-        move |response| {
-            if response == "delete" {
-                delete_from_cache(&entries);
-            }
-        },
-    );
+    Dialog::new(&heading, &body, "Delete")
+        .dangerous()
+        .show(move |_| delete_from_cache(&entries));
 }
 
 fn delete_from_cache(entries: &[(Entry, String)]) {
@@ -6022,13 +5059,9 @@ pub fn handle(response: Response) {
             if shows(&listing) {
                 match error {
                     Some(error) => {
-                        let message = glib::markup_escape_text(&format!("Failed to load: {error}"));
-                        let link = if error.starts_with(crate::fetch::COOKIES_ERROR) {
-                            " <a href=\"cathode:settings\">Open the settings</a>"
-                        } else {
-                            ""
-                        };
-                        ui.results_status.set_markup(&format!("{message}{link}"));
+                        set_results_status(&format!("Failed to load: {error}"));
+                        ui.results_status
+                            .set_active(error.starts_with(crate::fetch::COOKIES_ERROR));
                     }
                     None => update_results_status(),
                 }
@@ -6078,8 +5111,7 @@ pub fn handle(response: Response) {
                     }
                 }
                 Err(error) if on_page => {
-                    ui.video_description
-                        .set_text(&format!("Failed to load details: {error}"));
+                    ui.video.borrow_mut().description = format!("Failed to load details: {error}");
                 }
                 Err(_) => {
                     with(|state| state.info_lookups.remove(&key));
@@ -6123,7 +5155,7 @@ pub fn handle(response: Response) {
             if let Err(error) = suggestions::finish(&id, result) {
                 crate::log::warning!("Cannot get the suggestions of {id}: {error}");
             }
-            glib::timeout_add_seconds_local_once(SUGGESTION_WAIT_SECONDS, || {
+            app::after(Duration::from_secs(SUGGESTION_WAIT_SECONDS), || {
                 suggestions::cooled_down();
                 suggest_next();
             });
@@ -6200,7 +5232,7 @@ pub fn handle(response: Response) {
                 Status::Checking => {}
                 Status::Installing { tool, fraction } => {
                     let path = crate::tools::dir();
-                    banner.set_title(&match fraction {
+                    banner.set_text(&match fraction {
                         Some(fraction) => format!(
                             "Downloading {tool} to {}… {:.0}%",
                             path.display(),
@@ -6208,16 +5240,15 @@ pub fn handle(response: Response) {
                         ),
                         None => format!("Setting up {tool} in {}…", path.display()),
                     });
-                    banner.set_revealed(true);
+                    banner.set_visible(true);
                 }
                 Status::Done { errors } => {
                     if errors.is_empty() {
-                        banner.set_revealed(false);
+                        banner.set_visible(false);
                     } else {
-                        banner.set_title(&errors.join(" · "));
-                        banner.set_button_label(Some("Dismiss"));
-                        banner.connect_button_clicked(|banner| banner.set_revealed(false));
-                        banner.set_revealed(true);
+                        banner.set_text(&errors.join(" · "));
+                        banner.set_active(true);
+                        banner.set_visible(true);
                     }
                 }
             }
@@ -6252,39 +5283,21 @@ pub fn handle(response: Response) {
         }
         Response::Storyboard { id, frames } => {
             if ui.player.id().as_deref() == Some(&id) {
-                *ui.storyboard.borrow_mut() = frames.into_iter().map(texture).collect();
+                *ui.storyboard.borrow_mut() = frames.into_iter().map(picture).collect();
             }
         }
         Response::Thumbnail { id, large, image } => {
-            let texture = texture(image);
-
-            let pictures = with(|state| {
-                state.thumbnails[large as usize].insert(id.clone(), texture.clone());
-                state.waiting_pictures.remove(&id).unwrap_or_default()
-            });
-            for picture in pictures.iter().filter_map(|picture| picture.upgrade()) {
-                // The picture may have been recycled for another video since.
-                if picture.widget_name() == id {
-                    picture.set_paintable(Some(&texture));
-                }
-            }
-
-            if let Page::Video(entry) = current() {
-                let have_large = with(|state| state.thumbnails[1].contains_key(&id));
-                if entry.id == id && (large || !have_large) {
-                    ui.video_picture.set_paintable(Some(&texture));
-                }
-            }
+            with(|state| state.thumbnails[large as usize].insert(id, picture(image)));
         }
         Response::SocialProfile {
             pubkey,
-            picture,
+            picture: image,
             relay_list,
         } => {
             with(|state| state.social_relay_lists.insert(pubkey.clone(), relay_list));
             social::forget_name(&pubkey);
-            if let Some(image) = picture {
-                with(|state| state.social_pictures.insert(pubkey.clone(), texture(image)));
+            if let Some(image) = image {
+                with(|state| state.social_pictures.insert(pubkey.clone(), picture(image)));
             }
             refresh_following();
             if showing_person(&pubkey) {
@@ -6315,17 +5328,7 @@ pub fn handle(response: Response) {
             with(|state| state.channel_abouts.insert(id, about));
         }
         Response::Avatar { id, image } => {
-            let texture = texture(image);
-            let avatars = with(|state| {
-                state.avatars.insert(id.clone(), texture.clone());
-                state.waiting_avatars.remove(&id).unwrap_or_default()
-            });
-            for avatar in avatars.iter().filter_map(|avatar| avatar.upgrade()) {
-                // The avatar may have been given to another channel since.
-                if avatar.widget_name() == id {
-                    avatar.set_custom_image(Some(&texture));
-                }
-            }
+            with(|state| state.avatars.insert(id, picture(image)));
         }
         Response::Progress { id, fraction } => {
             let changed = with(|state| {
@@ -6382,7 +5385,6 @@ pub fn handle(response: Response) {
                     }
                     _ => {
                         with(|state| state.picked.remove(&id));
-                        sync_size_buttons(&id);
                     }
                 }
             }
