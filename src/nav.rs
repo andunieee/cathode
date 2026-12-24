@@ -366,6 +366,9 @@ fn current() -> Page {
 
 /// How long a passing message stays.
 const TOAST: Duration = Duration::from_secs(5);
+/// How many letters of a message are shown, and how many of a word before it can be broken.
+const TOAST_LENGTH: usize = 160;
+const TOAST_WORD: usize = 30;
 
 pub fn toast(message: &str) {
     thread_local! {
@@ -373,11 +376,28 @@ pub fn toast(message: &str) {
     }
     let id = LAST.get() + 1;
     LAST.set(id);
-    ui::get()
-        .toasts
-        .borrow_mut()
-        .push((id, message.to_string()));
+    ui::get().toasts.borrow_mut().push((id, shorten(message)));
     app::after(TOAST, move || dismiss_toast(id));
+}
+
+/// Cuts long messages, and lets the long words in them be broken into lines.
+fn shorten(message: &str) -> String {
+    let line = message.lines().next().unwrap_or_default();
+    let mut short = String::new();
+    let mut word = 0;
+    for (index, letter) in line.chars().enumerate() {
+        if index == TOAST_LENGTH {
+            short.push('…');
+            break;
+        }
+        word = if letter.is_whitespace() { 0 } else { word + 1 };
+        short.push(letter);
+        if word == TOAST_WORD {
+            short.push('\u{200b}');
+            word = 0;
+        }
+    }
+    short
 }
 
 pub fn dismiss_toast(id: u64) {

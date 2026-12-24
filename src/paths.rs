@@ -45,7 +45,7 @@ fn absolute(path: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 /// One of the absolute folders Windows keeps in the environment. Unlike the known-folder API,
-/// reading these works on any thread, without COM, and before GTK has started.
+/// reading these works on any thread, and without COM.
 #[cfg(windows)]
 fn from_env(name: &str) -> Option<PathBuf> {
     absolute(std::env::var_os(name).map(PathBuf::from))
@@ -83,6 +83,7 @@ fn fallback() -> PathBuf {
 
 /// In a Flatpak the `XDG_*_HOME` variables point into `~/.var/app/<id>`. The sandbox has access to
 /// the home folder, so the real directories are used, the same ones the unpackaged app uses.
+#[cfg(not(windows))]
 fn base(sandboxed: impl Fn(PathBuf) -> PathBuf, native: Option<PathBuf>) -> Option<PathBuf> {
     if cfg!(target_os = "linux") && std::path::Path::new("/.flatpak-info").exists() {
         absolute(dirs::home_dir().map(sandboxed))

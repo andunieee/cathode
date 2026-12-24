@@ -121,7 +121,7 @@ mkdir -p ~/.local/bin && curl -fL "$(curl -s https://api.github.com/repos/anduni
 ```
 It needs FUSE (otherwise run it with `--appimage-extract-and-run`) and glibc 2.41+.
 
-**Plain binary** (`.tar.gz`), for when you already have GTK 4.10+, libadwaita 1.7+ and libmpv installed. Same `--install-desktop-entry` flag:
+**Plain binary** (`.tar.gz`), for when you already have libmpv, libgbm (part of Mesa), libxkbcommon and fontconfig installed. Same `--install-desktop-entry` flag:
 ```
 mkdir -p ~/.local/bin && curl -fL "$(curl -s https://api.github.com/repos/andunieee/cathode/releases/latest | grep -o 'https://[^"]*linux-x86_64[^"]*\.tar\.gz')" | tar -xz -C ~/.local/bin cathode && ~/.local/bin/cathode --install-desktop-entry
 ```
@@ -178,8 +178,8 @@ Every `v*` tag publishes, on GitHub Releases: `.flatpak`, `.deb` (Debian 13+, Ub
 ## Building from source
 ### Dependencies
 * rustc
-* GTK 4.10+ and libadwaita 1.7+ (and their development headers)
 * libmpv (and its development headers)
+* On Linux, also libgbm (and its development headers), libxkbcommon and fontconfig, and a Vulkan driver to draw on the GPU
 * Nothing else: on startup Cathode downloads yt-dlp (kept up to date daily), and ffmpeg/ffprobe and deno if they aren't in your `PATH`, into the `tools` folder of the cache (`~/.cache/cathode/tools` on Linux), verifying their checksums
 
 ### Running

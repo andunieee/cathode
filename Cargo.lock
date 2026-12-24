@@ -306,12 +306,16 @@ dependencies = [
  "rkyv",
  "rune",
  "rune-kit",
+ "rune-objc",
+ "rune-win-com",
+ "rune-win32",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tokio",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

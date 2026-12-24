@@ -1,14 +1,35 @@
 //! Local dates and times.
 
-use std::ffi::CString;
+#[cfg(windows)]
+use std::ffi::c_char;
+use std::ffi::{CStr, CString};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Local(libc::tm);
 
+#[cfg(not(windows))]
+const SYSTEM_LOCALE: &CStr = c"";
+#[cfg(windows)]
+const SYSTEM_LOCALE: &CStr = c".UTF-8";
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn strftime(
+        buffer: *mut c_char,
+        size: usize,
+        format: *const c_char,
+        time: *const libc::tm,
+    ) -> usize;
+    #[link_name = "_mktime64"]
+    fn mktime(time: *mut libc::tm) -> i64;
+}
+#[cfg(not(windows))]
+use libc::{mktime, strftime};
+
 /// Has the names of days and months in the language of the system.
 pub fn use_system_names() {
     // SAFETY: called before any other thread is running.
-    unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
+    unsafe { libc::setlocale(libc::LC_TIME, SYSTEM_LOCALE.as_ptr()) };
 }
 
 /// Seconds since 1970.
@@ -22,20 +43,29 @@ pub fn local(seconds: i64) -> Local {
     let seconds = seconds as libc::time_t;
     // SAFETY: a zeroed `tm` is valid, and both pointers are to values that live here.
     let mut time: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&seconds, &mut time) };
+    #[cfg(not(windows))]
+    unsafe {
+        libc::localtime_r(&seconds, &mut time)
+    };
+    #[cfg(windows)]
+    unsafe {
+        libc::localtime_s(&mut time, &seconds)
+    };
     Local(time)
 }
 
 impl Local {
     /// Formats as `strftime` does, in the user's language.
     pub fn format(&self, format: &str) -> String {
+        #[cfg(windows)]
+        let format = format.replace("%-", "%#");
         let Ok(format) = CString::new(format) else {
             return String::new();
         };
         let mut buffer = [0u8; 128];
         // SAFETY: the length is that of the buffer.
         let written = unsafe {
-            libc::strftime(
+            strftime(
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
                 format.as_ptr(),
@@ -59,7 +89,7 @@ impl Local {
         noon.tm_mday -= 1;
         noon.tm_hour = 12;
         // SAFETY: `mktime` takes days out of range, and `noon` is ours.
-        let yesterday = unsafe { libc::mktime(&mut noon) };
+        let yesterday = unsafe { mktime(&mut noon) };
         #[allow(clippy::unnecessary_cast)]
         if self.day() == local(yesterday as i64).day() {
             return "Yesterday".to_string();

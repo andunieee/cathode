@@ -3,13 +3,12 @@ name: Release
 # Build portable release bundles when a "v" tag is pushed:
 #   linux   : x86_64 .tar.gz (plain binary), portable .AppImage, .deb (Debian 13+),
 #             .rpm (Fedora, needs RPM Fusion's mpv-libs) and a .flatpak bundle
-#   windows : x86_64 .zip   (UCRT64 GTK4 + libmpv runtime, launch via cathode.bat)
+#   windows : x86_64 .zip   (UCRT64 libmpv runtime, launch via cathode.bat)
 #   macos   : arm64  .zip   (cathode.app with bundled Homebrew libraries)
 # then updates the Homebrew cask (and the cathode-bin AUR package, currently disabled).
 #
-# GTK4 cannot be linked statically upstream, so every bundle simply ships
-# all runtime libraries next to the binary. yt-dlp is not bundled: the app
-# fetches it at runtime.
+# libmpv is linked dynamically, so every bundle ships it and what it needs next to
+# the binary. yt-dlp is not bundled: the app fetches it at runtime.
 
 on:
   push:
@@ -25,16 +24,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # libadwaita >= 1.7 is required (adw::WrapBox), which Ubuntu 24.04 (1.5) doesn't have,
-  # so the Linux builds run in Debian 13 (libadwaita 1.7, glibc 2.41). The AppImage bundles
-  # that glibc for older hosts.
+  # The Linux builds run in Debian 13 (glibc 2.41). The AppImage bundles that glibc for
+  # older hosts.
   linux:
     name: linux (x86_64)
     runs-on: ubuntu-24.04
     container: debian:trixie
     env:
       APPIMAGE_EXTRACT_AND_RUN: "1" # let linuxdeploy run without FUSE
-      DEPLOY_GTK_VERSION: "4" # gtk plugin: bundle GTK4, not GTK3
     steps:
       - name: Install build dependencies
         run: |
@@ -42,8 +39,8 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates curl git wget file xz-utils patchelf desktop-file-utils \
             build-essential cmake pkg-config dpkg-dev \
-            libgtk-4-dev libadwaita-1-dev libmpv-dev \
-            librsvg2-dev librsvg2-bin libssl-dev
+            libmpv-dev libgbm-dev libxkbcommon0 libxkbcommon-x11-0 \
+            librsvg2-bin libssl-dev
 
       - uses: actions/checkout@v4
 
@@ -75,20 +72,20 @@ jobs:
             -o AppDir/usr/share/icons/hicolor/256x256/apps/io.github.andunieee.Cathode.png
 
           wget -qc https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          wget -qc https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
           wget -qc https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           wget -qc https://raw.githubusercontent.com/AppImageCommunity/pkg2appimage/master/excludelist
-          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh appimagetool-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage appimagetool-x86_64.AppImage
 
           # linuxdeploy copies the binary plus all (transitively) linked
-          # shared libraries into AppDir/usr/lib and rewrites their RUNPATHs;
-          # the gtk plugin adds themes, glib schemas, pixbuf loaders, IMs etc.
+          # shared libraries into AppDir/usr/lib and rewrites their RUNPATHs.
+          # The xkbcommon ones are loaded at runtime, so it has to be told about them.
           ./linuxdeploy-x86_64.AppImage \
             --appdir AppDir \
             -e AppDir/usr/bin/cathode \
             -d AppDir/usr/share/applications/io.github.andunieee.Cathode.desktop \
             -i AppDir/usr/share/icons/hicolor/256x256/apps/io.github.andunieee.Cathode.png \
-            --plugin gtk \
+            -l /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
+            -l /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
             --exclude-library 'libEGL.so*' \
             --exclude-library 'libGL.so*'
 
@@ -118,7 +115,7 @@ jobs:
           ln -s "${stdcxx##*/}" AppDir/usr/lib/libstdc++/libstdc++.so.6
           cp -L /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 AppDir/usr/lib/libstdc++/
           # Hosts that old also have older copies of the libraries the excludelist leaves to them
-          # (Ubuntu 22.04's harfbuzz is too old for pango): ship those for exec.sh to use along
+          # (Ubuntu 22.04's harfbuzz is too old for libass): ship those for exec.sh to use along
           # with glibc, all but the GL drivers' (which must be the host's) and pipewire/jack.
           mkdir -p AppDir/usr/lib/excluded
           { echo AppDir/usr/bin/cathode; find AppDir/usr/lib -type f -name '*.so*' -not -path '*/glibc/*' -not -path '*/libstdc++/*' -not -path '*/excluded/*'; } \
@@ -134,10 +131,11 @@ jobs:
           [ -x AppDir/usr/lib/glibc/ld-linux-x86-64.so.2 ] || { echo "no dynamic loader in the bundle"; exit 1; }
           [ -e AppDir/usr/lib/excluded/libharfbuzz.so.0 ] || { echo "no harfbuzz in usr/lib/excluded"; exit 1; }
           # Without --output, linuxdeploy leaves AppRun a symlink to the binary: write the
-          # wrapper that sources the hooks (the gtk plugin's and ours) as it would.
+          # wrapper that sources our hooks as it would.
+          mkdir -p AppDir/apprun-hooks
           install -m0644 packaging/appimage/fallback-libs.sh AppDir/apprun-hooks/
           install -m0644 packaging/appimage/exec.sh AppDir/apprun-exec.sh
-          rm AppDir/AppRun
+          rm -f AppDir/AppRun
           ln -sf usr/bin/cathode AppDir/AppRun.wrapped
           {
             printf '#! /usr/bin/env bash\n\nset -e\n\nthis_dir="$(readlink -f "$(dirname "$0")")"\n\n'
@@ -148,7 +146,10 @@ jobs:
           } > AppDir/AppRun
           chmod 0755 AppDir/AppRun
           cat AppDir/AppRun
-          grep -q linuxdeploy-plugin-gtk.sh AppDir/AppRun
+          grep -q fallback-libs.sh AppDir/AppRun
+          for lib in libmpv.so.2 libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+            [ -e "AppDir/usr/lib/$lib" ] || { echo "missing $lib in the bundle"; exit 1; }
+          done
 
           # AppImage names don't say "linux": they all are.
           ARCH=x86_64 ./appimagetool-x86_64.AppImage AppDir "dist/cathode-${TAG}-x86_64.AppImage"
@@ -168,7 +169,7 @@ jobs:
         run: |
           dnf install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
           dnf install -y git tar gzip curl gcc gcc-c++ cmake pkgconf-pkg-config rpm-build \
-            gtk4-devel libadwaita-devel mpv-devel openssl-devel
+            mpv-devel mesa-libgbm-devel openssl-devel
 
       - uses: actions/checkout@v4
 
@@ -215,7 +216,7 @@ jobs:
     needs: flatpak-sources
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
     steps:
       - uses: actions/checkout@v4
@@ -224,7 +225,7 @@ jobs:
           name: flatpak-sources
           path: packaging/flatpak
 
-      # The image ships the GNOME SDK and runtimes in its own read-only layers.
+      # The image ships the freedesktop SDK and runtimes in its own read-only layers.
       # flatpak updates a runtime by atomically swapping its directory, which
       # overlayfs refuses with EXDEV ("Invalid cross-device link") as soon as
       # one of the two directories is still in a lower layer. Copying the
@@ -260,7 +261,7 @@ jobs:
       - name: Install build dependencies
         run: |
           brew update
-          brew install gtk4 libadwaita mpv librsvg
+          brew install mpv librsvg
 
       - name: Build
         run: |
@@ -278,10 +279,10 @@ jobs:
           APP="cathode.app"
           MACOS_DIR="$APP/Contents/MacOS"
           RES_DIR="$APP/Contents/Resources"
-          LIBDIR="$MACOS_DIR/lib"
-          mkdir -p "$LIBDIR" "$RES_DIR/share" "$RES_DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+          LIBDIR="$APP/Contents/Frameworks"
+          mkdir -p "$MACOS_DIR" "$LIBDIR" "$RES_DIR"
 
-          cp target/release/cathode "$MACOS_DIR/cathode-bin"
+          cp target/release/cathode "$MACOS_DIR/cathode"
 
           cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -302,7 +303,7 @@ jobs:
           EOF
 
           # Finder strips DYLD_* env vars, so all libraries are resolved with
-          # @executable_path rpaths baked into the binary and every dylib.
+          # @executable_path paths baked into the binary and every dylib.
           BREW="$(brew --prefix)"
 
           # 1. copy every Homebrew dylib, recursively via otool.
@@ -321,19 +322,8 @@ jobs:
               collect "$dep"
             done < <(otool -L "$abs" | awk 'NR>1{print $1}' | sed "s|^@rpath|$BREW/lib|")
           }
-          otool -L "$MACOS_DIR/cathode-bin" | awk 'NR>1{print $1}' | sed "s|^@rpath|$BREW/lib|" | while read -r dep; do
+          otool -L "$MACOS_DIR/cathode" | awk 'NR>1{print $1}' | sed "s|^@rpath|$BREW/lib|" | while read -r dep; do
             collect "$dep"
-          done
-
-          # gdk-pixbuf loaders (PNG/SVG icons...) are dlopen()ed, so they are not in otool's
-          # output: copy them with their dependencies and keep them next to the other libraries.
-          PIXBUF="$RES_DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders"
-          cp "$BREW"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so "$PIXBUF/"
-          chmod u+w "$PIXBUF"/*.so
-          for loader in "$PIXBUF"/*.so; do
-            while read -r dep; do
-              collect "$dep"
-            done < <(otool -L "$loader" | awk 'NR>1{print $1}' | sed "s|^@rpath|$BREW/lib|")
           done
 
           # 2. rewrite every reference to point into the bundle.
@@ -342,34 +332,16 @@ jobs:
               case "$dep" in
                 /usr/lib/*|/System/*|@executable_path/*) continue ;;
               esac
-              install_name_tool -change "$dep" "@executable_path/lib/$(basename "$dep")" "$1"
+              install_name_tool -change "$dep" "@executable_path/../Frameworks/$(basename "$dep")" "$1"
             done < <(otool -L "$1" | awk 'NR>1{print $1}')
           }
-          rewrite "$MACOS_DIR/cathode-bin"
-          for lib in "$LIBDIR"/* "$PIXBUF"/*.so; do
-            install_name_tool -id "@executable_path/lib/$(basename "$lib")" "$lib" 2>/dev/null || true
+          rewrite "$MACOS_DIR/cathode"
+          for lib in "$LIBDIR"/*; do
+            install_name_tool -id "@executable_path/../Frameworks/$(basename "$lib")" "$lib" 2>/dev/null || true
             rewrite "$lib"
           done
 
-          # 3. Data GTK looks up at runtime: compiled glib schemas and the icon themes.
-          mkdir -p "$RES_DIR/share/glib-2.0/schemas" "$RES_DIR/share/icons"
-          cp "$BREW"/share/glib-2.0/schemas/*.xml "$RES_DIR/share/glib-2.0/schemas/"
-          glib-compile-schemas "$RES_DIR/share/glib-2.0/schemas"
-          for theme in Adwaita hicolor; do
-            [ -d "$BREW/share/icons/$theme" ] && cp -R "$BREW/share/icons/$theme" "$RES_DIR/share/icons/"
-          done
-
-          # The loaders cache lists absolute paths, so it is written on each launch.
-          # It is queried from Homebrew's own loaders: the bundled copies point at
-          # @executable_path/lib, which gdk-pixbuf-query-loaders can't dlopen
-          # (that left the cache empty, without even the SVG loader).
-          BREW_PIXBUF="$BREW/lib/gdk-pixbuf-2.0/2.10.0/loaders"
-          GDK_PIXBUF_MODULEDIR="$BREW_PIXBUF" "$BREW/bin/gdk-pixbuf-query-loaders" "$BREW_PIXBUF"/*.so \
-            | sed "s|$BREW_PIXBUF|@RES@/lib/gdk-pixbuf-2.0/2.10.0/loaders|" > "$RES_DIR/loaders.cache.in"
-          grep -q '@RES@/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so' "$RES_DIR/loaders.cache.in" \
-            || { echo "the pixbuf loaders cache has no SVG loader"; cat "$RES_DIR/loaders.cache.in"; exit 1; }
-
-          # 4. App icon.
+          # 3. App icon.
           ICONSET="$(mktemp -d)/Cathode.iconset"
           mkdir -p "$ICONSET"
           for size in 16 32 128 256 512; do
@@ -378,24 +350,24 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o "$RES_DIR/Cathode.icns"
 
-          cat > "$MACOS_DIR/cathode" <<'EOF'
-          #!/bin/bash
-          HERE="$(cd "$(dirname "$0")" && pwd)"
-          RES="$(cd "$HERE/../Resources" && pwd)"
-          CACHE="${TMPDIR:-/tmp}/cathode-pixbuf-$(id -u).cache"
-          sed "s|@RES@|$RES|g" "$RES/loaders.cache.in" > "$CACHE"
-          export GDK_PIXBUF_MODULE_FILE="$CACHE"
-          export XDG_DATA_DIRS="$RES/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
-          export GSETTINGS_SCHEMA_DIR="$RES/share/glib-2.0/schemas"
-          exec "$HERE/cathode-bin" "$@"
-          EOF
-          chmod +x "$MACOS_DIR/cathode"
-
           # install_name_tool invalidated every ad-hoc signature; on Apple
           # Silicon unsigned/modded binaries get killed on load, so re-sign
           # everything ad-hoc (`-` = no Apple Developer identity needed).
-          find "$APP" -name '*.dylib' | while read -r f; do codesign --force --sign - "$f"; done
-          codesign --force --sign - "$MACOS_DIR/cathode-bin"
+          for lib in "$LIBDIR"/*; do codesign --force --sign - "$lib"; done
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          # Fail here rather than ship a bundle that can't start.
+          compgen -G "$LIBDIR/libmpv*.dylib" > /dev/null || { echo "missing libmpv in the bundle"; exit 1; }
+          for f in "$MACOS_DIR/cathode" "$LIBDIR"/*; do
+            while read -r dep; do
+              case "$dep" in
+                /usr/lib/*|/System/*) continue ;;
+                @executable_path/../Frameworks/*) [ -e "$LIBDIR/$(basename "$dep")" ] && continue ;;
+              esac
+              echo "$f needs $dep, which is not in the bundle"; exit 1
+            done < <(otool -L "$f" | awk 'NR>1{print $1}')
+          done
 
           mkdir -p dist
           ditto -c -k --keepParent "$APP" "dist/cathode-macos-arm64-${TAG}.zip"
@@ -420,17 +392,14 @@ jobs:
           update: false
           release: false
           # pkgconf and make are no longer pulled in by the toolchain group,
-          # but glib-sys (pkg-config) and aws-lc-sys (cmake) need them.
+          # but the crates that build C code need them.
           install: >-
             mingw-w64-ucrt-x86_64-rust
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-make
-            mingw-w64-ucrt-x86_64-gtk4
-            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-mpv
-            mingw-w64-ucrt-x86_64-adwaita-icon-theme
-            mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-ntldd
 
       - name: Build
@@ -444,25 +413,14 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
 
-          # Bundle layout mirrors an msys2 install prefix; on Windows glib
-          # resolves glib/gtk resource dirs *relative to the DLL location*,
-          # so putting DLLs in bundle/bin and resources under bundle/share
-          # and bundle/lib makes the tree relocatable without env tricks.
-          mkdir -p bundle/bin \
-            bundle/share/glib-2.0/schemas \
-            bundle/share/icons \
-            bundle/lib/gdk-pixbuf-2.0/2.10.0/loaders
-
+          mkdir -p bundle/bin
           cp target/release/cathode.exe bundle/bin/
 
-          cp /ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll bundle/lib/gdk-pixbuf-2.0/2.10.0/loaders/
-
-          # Copy every dependency DLL (recursively via ntldd) of the binary and
-          # of the dlopen()ed pixbuf loaders, skipping the Windows system ones
-          # that are already present on any machine. ntldd prints Windows paths
-          # ("D:\a\_temp\msys64\ucrt64\bin\foo.dll", runner root varies), so the
+          # Copy every dependency DLL (recursively via ntldd) of the binary, skipping the
+          # Windows system ones that are already present on any machine. ntldd prints Windows
+          # paths ("D:\a\_temp\msys64\ucrt64\bin\foo.dll", runner root varies), so the
           # backslashes are turned into slashes before matching.
-          ntldd -R bundle/bin/cathode.exe bundle/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll \
+          ntldd -R bundle/bin/cathode.exe \
             | tr -s '[:space:]' '\n' | tr '\\' '/' | while read -r tok; do
             case "$tok" in
               /ucrt64/*|?:/*)
@@ -474,32 +432,13 @@ jobs:
             esac
           done
 
-          # Adwaita's icons are SVG only: without this loader none of them show up.
-          compgen -G "bundle/lib/gdk-pixbuf-2.0/2.10.0/loaders/*svg*.dll" > /dev/null \
-            || { echo "missing the SVG pixbuf loader"; exit 1; }
-
           # Fail here rather than ship a bundle that can't start.
-          for dll in libgtk-4-1.dll libadwaita-1-0.dll libcairo-2.dll libcairo-gobject-2.dll \
-            libgdk_pixbuf-2.0-0.dll libglib-2.0-0.dll libmpv-2.dll; do
-            [ -e "bundle/bin/$dll" ] || { echo "missing $dll in the bundle"; exit 1; }
-          done
-
-          # glib schemas (compiled), icon theme, pixbuf loaders cache.
-          cp /ucrt64/share/glib-2.0/schemas/*.xz bundle/share/glib-2.0/schemas/ 2>/dev/null || true
-          cp -r /ucrt64/share/glib-2.0/schemas/gschemas.compiled bundle/share/glib-2.0/schemas/
-          cp -r /ucrt64/share/icons/hicolor bundle/share/icons/
-          # The symbolic icons the UI uses come from the Adwaita theme, GTK itself has only a few.
-          cp -r /ucrt64/share/icons/Adwaita bundle/share/icons/
-          # The app icon by name (About page, window icon).
-          mkdir -p bundle/share/icons/hicolor/scalable/apps
-          cp assets/io.github.andunieee.Cathode.svg bundle/share/icons/hicolor/scalable/apps/
-          (cd bundle && gdk-pixbuf-query-loaders lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll \
-            > lib/gdk-pixbuf-2.0/2.10.0/loaders.cache)
+          [ -e bundle/bin/libmpv-2.dll ] || { echo "missing libmpv-2.dll in the bundle"; exit 1; }
 
           # CRLF batch wrapper (Finder-style entry point, LF breaks cmd.exe).
           # `start /D` keeps the app out of Program Files (or wherever the zip was unpacked):
           # its working directory is %LOCALAPPDATA%, which is always writable.
-          printf '@echo off\r\nset GDK_PIXBUF_MODULE_FILE=%%~dp0lib\\gdk-pixbuf-2.0\\2.10.0\\loaders.cache\r\nstart "" /D "%%LOCALAPPDATA%%" "%%~dp0bin\\cathode.exe" %%*\r\n' > bundle/cathode.bat
+          printf '@echo off\r\nstart "" /D "%%LOCALAPPDATA%%" "%%~dp0bin\\cathode.exe" %%*\r\n' > bundle/cathode.bat
 
           mkdir -p dist
           # The installer: Start menu entry, uninstaller and the cathode:// handler.
@@ -532,9 +471,9 @@ jobs:
         run: |
           FLAT=$(mktemp -d); NOTES=$(mktemp); cp -v -r dist/*/* "$FLAT"/; rm -f "$NOTES"
           cat > "$NOTES" <<'EOF'
-          Portable bundles — all runtime libraries included (GTK4 cannot be linked statically upstream).
+          Portable bundles — all runtime libraries included (libmpv and what it needs).
 
-          - **linux**: `.flatpak` (`flatpak install cathode-*.flatpak`), `.deb` (Debian 13+, Ubuntu 25.04+), `.rpm` (Fedora, needs [RPM Fusion](https://rpmfusion.org) for `mpv-libs`), `.AppImage` (needs FUSE; run with `--appimage-extract-and-run` otherwise), or `.tar.gz` (requires system GTK4 4.10+/libadwaita 1.7+/libmpv).
+          - **linux**: `.flatpak` (`flatpak install cathode-*.flatpak`), `.deb` (Debian 13+, Ubuntu 25.04+), `.rpm` (Fedora, needs [RPM Fusion](https://rpmfusion.org) for `mpv-libs`), `.AppImage` (needs FUSE; run with `--appimage-extract-and-run` otherwise), or `.tar.gz` (requires the system's libmpv, libgbm, libxkbcommon and fontconfig).
           - **macos**: Apple Silicon (arm64) only, unsigned — first launch: right-click > Open, or `xattr -d com.apple.quarantine cathode.app`.
           - **windows**: run the `-setup-` installer, or extract the `.zip` and run `cathode.bat`.
           yt-dlp is managed by the app at runtime, not bundled.
@@ -624,7 +563,8 @@ jobs:
           license=('GPL-3.0-only')
           provides=('cathode')
           conflicts=('cathode')
-          depends=('gtk4' 'libadwaita' 'mpv')
+          depends=('mpv' 'mesa' 'libglvnd' 'vulkan-icd-loader' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'freetype2')
+          optdepends=('vulkan-driver: drawing on the GPU')
           source=("cathode-\${pkgver}.deb::https://github.com/andunieee/cathode/releases/download/v\${pkgver}/cathode-linux-amd64-v\${pkgver}.deb")
           sha256sums=('${SHA}')
 

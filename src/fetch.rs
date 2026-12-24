@@ -622,10 +622,41 @@ pub fn spawn(on_response: impl Fn(Response) + Send + Sync + 'static) -> Unbounde
             .enable_all()
             .build()
             .expect("Failed to start tokio runtime");
+        #[cfg(unix)]
+        rt.spawn(quit_when_told());
         rt.block_on(run(rx, on_response));
     });
 
     tx
+}
+
+/// Closes the app like its window does on Ctrl+C, or when the terminal goes away. The second time
+/// it doesn't wait.
+#[cfg(unix)]
+async fn quit_when_told() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let kinds = [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+    ];
+    let [Ok(mut interrupt), Ok(mut terminate), Ok(mut hangup)] = kinds.map(signal) else {
+        return;
+    };
+    let mut asked = false;
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        if asked {
+            std::process::exit(130);
+        }
+        asked = true;
+        crate::log::info!("told to quit");
+        crate::app::invoke(crate::view::quit);
+    }
 }
 
 async fn run(

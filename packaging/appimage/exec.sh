@@ -5,8 +5,8 @@
 # through its own dynamic loader, given the library path on the command line so that the
 # programs we start (yt-dlp, ffmpeg...) keep using the host's. Such a host's libraries are
 # older too, so the ones the excludelist leaves to the host come from usr/lib/excluded then
-# (pango needs a newer harfbuzz than Ubuntu 22.04's), all but the GL drivers'. Hosts with a
-# newer glibc keep theirs: the host's GL drivers, which GTK and mpv load, may need it.
+# (libass needs a newer harfbuzz than Ubuntu 22.04's), all but the GL drivers'. Hosts with a
+# newer glibc keep theirs: the host's GL drivers, which Cathode and mpv load, may need it.
 
 # Whether version $1 is older than $2.
 older() {

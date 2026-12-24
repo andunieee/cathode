@@ -21,6 +21,7 @@ use crate::dialog;
 use crate::library;
 use crate::nav;
 use crate::profile;
+use crate::settings::{self as preferences, Style};
 use crate::ui::{self, Ui};
 use parts::*;
 
@@ -40,7 +41,11 @@ fn watch(window: &ui::Window, cx: &Cx<App>) -> (f32, f32) {
 
 pub fn main(app: &App, cx: &mut Cx<App>) -> El {
     let ui = ui::get();
-    let k = &Kit::neutral(cx.system_dark());
+    let k = &Kit::neutral(match preferences::get().style {
+        Style::System => cx.system_dark(),
+        Style::Light => false,
+        Style::Dark => true,
+    });
     let dark = &Kit::neutral(true);
     let size = watch(&ui.window, cx);
     let mut layer = Layer::new();
@@ -470,7 +475,17 @@ fn player_key(key: &Key, shift: bool) -> bool {
 }
 
 pub fn closing(_: &mut App, _: &mut Tx) -> CloseResponse {
+    wind_down();
+    CloseResponse::Close
+}
+
+fn wind_down() {
     nav::save_session();
     ui::get().player.shut_down();
-    CloseResponse::Close
+}
+
+#[cfg(unix)]
+pub fn quit() {
+    wind_down();
+    app::later(|_, tx| tx.quit());
 }

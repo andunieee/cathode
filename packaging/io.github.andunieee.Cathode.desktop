@@ -7,6 +7,6 @@ Exec=cathode %U
 Icon=io.github.andunieee.Cathode
 Terminal=false
 MimeType=x-scheme-handler/cathode;
-Categories=AudioVideo;Video;Player;GTK;
+Categories=AudioVideo;Video;Player;
 Keywords=youtube;video;yt-dlp;mpv;
 StartupNotify=true

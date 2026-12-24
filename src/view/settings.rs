@@ -112,13 +112,16 @@ fn setting(k: &Kit, title: &str, subtitle: &str, control: El) -> El {
 }
 
 fn switch(k: &Kit, title: &str, subtitle: &str, on: bool, set: impl Fn(bool) + 'static) -> El {
+    let mut visible = k.clone();
+    visible.c.border_weak = k.c.text_faint;
+    visible.c.std_border = k.c.text_faint;
     let control = Switch::new(on)
         .key(title)
         .label(title)
         .hide_label()
         .standard()
         .on_toggle(move |_: &mut App| set(!on))
-        .build(k)
+        .build(&visible)
         .cursor(Cursor::Pointer);
     setting(k, title, subtitle, control)
 }
