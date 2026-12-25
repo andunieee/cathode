@@ -34,14 +34,24 @@ pub fn player(k: &Kit, app: &App, layer: &mut Layer, size: (f32, f32), scale: f3
     let ui = ui::get();
     ui.player.resize(size.0 * scale, size.1 * scale);
     let shown = ui.player_controls.get() && !ui.shortcuts.get();
+    let plain = if ui.popout.get() {
+        ui.popout_window.plain.get()
+    } else {
+        ui.window.plain.get()
+    };
+    ui.player.set_plain(plain);
     let mut video = el()
         .key("video")
         .absolute(0.0, 0.0)
         .w(size.0)
         .h(size.1)
-        .native_surface(ui.player.surface(), SurfaceFit::Fit)
         .on_press(|_: &mut App| nav::toggle_pause())
         .on_double_press(|_: &mut App| nav::toggle_fullscreen());
+    video = if plain {
+        video.pixels_fit(ui.player.pixels(), SurfaceFit::Fit)
+    } else {
+        video.native_surface(ui.player.surface(), SurfaceFit::Fit)
+    };
     if !shown && ui.filling() {
         video = video.cursor(Cursor::Hidden);
     }

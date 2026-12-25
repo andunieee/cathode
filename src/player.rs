@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use libmpv2::Mpv;
-use rune::NativeSurface;
+use rune::{NativeSurface, Pixels};
 
 use crate::app;
 use crate::video::Video;
@@ -90,6 +90,15 @@ impl Player {
 
     pub fn surface(&self) -> &NativeSurface {
         &self.video.surface
+    }
+
+    /// The picture for a window drawn without a GPU, which can't show the surface.
+    pub fn pixels(&self) -> &Pixels {
+        &self.video.pixels
+    }
+
+    pub fn set_plain(&self, plain: bool) {
+        self.video.set_plain(plain);
     }
 
     /// Tells how many pixels the picture takes on screen.

@@ -68,15 +68,21 @@ fn address(egl: &Egl, name: &str) -> *mut c_void {
         .map_or(std::ptr::null_mut(), |function| function as *mut c_void)
 }
 
+/// Waits for the window to be on a GPU. False if it still isn't after a while.
+pub fn wait_for_window() -> bool {
+    let waited = Instant::now();
+    while !rune::is_headless() && import_target().is_none() {
+        let stopped = super::SIGNAL.lock().is_ok_and(|signal| signal.stop);
+        if stopped || waited.elapsed() >= TARGET_WAIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 impl<'a> Gpu<'a> {
     pub fn new(mpv: &'static Mpv, surface: &'a NativeSurface) -> Result<Self, String> {
-        let waited = Instant::now();
-        while !rune::is_headless() && import_target().is_none() && waited.elapsed() < TARGET_WAIT {
-            if super::SIGNAL.lock().is_ok_and(|signal| signal.stop) {
-                return Err("stopped".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
         let node = import_target()
             .and_then(|target| target.render_node)
             .unwrap_or("/dev/dri/renderD128".into());

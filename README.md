@@ -121,7 +121,7 @@ mkdir -p ~/.local/bin && curl -fL "$(curl -s https://api.github.com/repos/anduni
 ```
 It needs FUSE (otherwise run it with `--appimage-extract-and-run`) and glibc 2.41+.
 
-**Plain binary** (`.tar.gz`), for when you already have libmpv, libgbm (part of Mesa), libxkbcommon and fontconfig installed. Same `--install-desktop-entry` flag:
+**Plain binary** (`.tar.gz`), for when you already have libmpv, libgbm (part of Mesa), libxkbcommon and fontconfig installed, and preferably a Vulkan driver for your GPU, as without one everything is drawn on the CPU. Same `--install-desktop-entry` flag:
 ```
 mkdir -p ~/.local/bin && curl -fL "$(curl -s https://api.github.com/repos/andunieee/cathode/releases/latest | grep -o 'https://[^"]*linux-x86_64[^"]*\.tar\.gz')" | tar -xz -C ~/.local/bin cathode && ~/.local/bin/cathode --install-desktop-entry
 ```

@@ -1,7 +1,7 @@
 //! Renders mpv's video on a thread of its own, handing the frames to a Rune surface.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,8 +10,8 @@ use libmpv2::Mpv;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType};
 use libmpv2_sys as sys;
-use rune::NativeSurface;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
+use rune::{NativeSurface, Pixels};
 
 /// Opening the GPU can fail while the window is being set up, so it is tried again.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -61,10 +61,14 @@ struct Shared {
     settling: AtomicU32,
     /// Width and height in pixels, in the high and low halves.
     size: AtomicU64,
+    /// Whether the window is drawn without a GPU, which can't show the surface.
+    plain: AtomicBool,
 }
 
 pub struct Video {
     pub surface: NativeSurface,
+    /// Shows the video instead of the surface in a window drawn without a GPU.
+    pub pixels: Pixels,
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -73,17 +77,20 @@ impl Video {
     /// `ready` is called on the thread once files can be loaded.
     pub fn new(mpv: &'static Mpv, ready: impl FnOnce() + Send + 'static) -> Self {
         let surface = NativeSurface::new();
+        let pixels = Pixels::new();
         let shared = Arc::new(Shared::default());
         shared.size.store(pack([1280, 720]), Ordering::Relaxed);
         let thread = std::thread::Builder::new()
             .name("video".to_string())
             .spawn({
-                let (surface, shared) = (surface.clone(), shared.clone());
-                move || run(mpv, &surface, &shared, ready)
+                let (surface, pixels) = (surface.clone(), pixels.clone());
+                let shared = shared.clone();
+                move || run(mpv, &surface, &pixels, &shared, ready)
             })
             .expect("Failed to start the video thread");
         Self {
             surface,
+            pixels,
             shared,
             thread: Mutex::new(Some(thread)),
         }
@@ -100,6 +107,12 @@ impl Video {
         let size = pack([side(width), side(height)]);
         if self.shared.size.swap(size, Ordering::Relaxed) != size {
             fresh();
+        }
+    }
+
+    pub fn set_plain(&self, plain: bool) {
+        if self.shared.plain.swap(plain, Ordering::Relaxed) != plain {
+            self.settle();
         }
     }
 
@@ -129,13 +142,14 @@ trait Renderer {
 fn run(
     mpv: &'static Mpv,
     surface: &NativeSurface,
+    pixels: &Pixels,
     shared: &Shared,
     ready: impl FnOnce() + Send + 'static,
 ) {
     let mut ready = Some(ready);
     let mut frame = 0;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if std::env::var_os("CATHODE_SOFTWARE_VIDEO").is_none() {
+    if std::env::var_os("CATHODE_SOFTWARE_VIDEO").is_none() && window_has_gpu(shared) {
         let mut gpu = gpu::Gpu::new(mpv, surface);
         for _ in 1..GPU_TRIES {
             let Err(error) = &gpu else { break };
@@ -157,7 +171,7 @@ fn run(
             Err(error) => crate::log::warning!("cannot draw the video on the GPU: {error}"),
         }
     }
-    match Software::new(mpv, surface) {
+    match Software::new(mpv, surface, pixels, shared) {
         Ok(mut renderer) => {
             crate::log::info!("drawing the video on the CPU");
             if let Some(ready) = ready.take() {
@@ -169,6 +183,16 @@ fn run(
         }
         Err(error) => crate::log::error!("cannot draw the video: {error}"),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn window_has_gpu(shared: &Shared) -> bool {
+    gpu::wait_for_window() || !shared.plain.load(Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn window_has_gpu(_: &Shared) -> bool {
+    true
 }
 
 fn draw_frames(
@@ -280,6 +304,8 @@ impl PlaneRecycler for Recycler {
 struct Software<'a> {
     context: *mut sys::mpv_render_context,
     surface: &'a NativeSurface,
+    pixels: &'a Pixels,
+    shared: &'a Shared,
     recycler: Arc<dyn PlaneRecycler>,
     recycled: mpsc::Receiver<Vec<u8>>,
 }
@@ -293,7 +319,12 @@ fn parameter(type_: u32, data: *mut c_void) -> sys::mpv_render_param {
 }
 
 impl<'a> Software<'a> {
-    fn new(mpv: &'static Mpv, surface: &'a NativeSurface) -> Result<Self, String> {
+    fn new(
+        mpv: &'static Mpv,
+        surface: &'a NativeSurface,
+        pixels: &'a Pixels,
+        shared: &'a Shared,
+    ) -> Result<Self, String> {
         let mut context = std::ptr::null_mut();
         let mut parameters = [
             parameter(
@@ -317,6 +348,8 @@ impl<'a> Software<'a> {
         Ok(Self {
             context,
             surface,
+            pixels,
+            shared,
             recycler: Arc::new(Recycler(recycle)),
             recycled,
         })
@@ -331,6 +364,8 @@ impl Renderer for Software<'_> {
     }
 
     fn draw(&mut self, size: [u32; 2], id: u64) -> Result<(), String> {
+        let plain = self.shared.plain.load(Ordering::Relaxed);
+        let format = if plain { c"rgb0" } else { c"bgr0" };
         let mut sides = size.map(|side| side as i32);
         let mut stride = size[0] as usize * 4;
         let length = stride * size[1] as usize;
@@ -346,7 +381,7 @@ impl Renderer for Software<'_> {
             ),
             parameter(
                 sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
-                c"bgr0".as_ptr() as *mut c_void,
+                format.as_ptr() as *mut c_void,
             ),
             parameter(
                 sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
@@ -363,6 +398,14 @@ impl Renderer for Software<'_> {
             unsafe { sys::mpv_render_context_render(self.context, parameters.as_mut_ptr()) };
         if error != 0 {
             return Err(format!("mpv error {error}"));
+        }
+        if plain {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+            let old = self.pixels.replace(size[0], size[1], pixels);
+            self.recycler.recycle([old, Vec::new()]);
+            return Ok(());
         }
         let frame = ByteFrame {
             width: size[0],

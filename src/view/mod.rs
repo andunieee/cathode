@@ -32,6 +32,10 @@ const SEARCH_MENUS_WIDTH: f32 = 680.0;
 fn watch(window: &ui::Window, cx: &Cx<App>) -> (f32, f32) {
     let size = cx.window_size();
     window.size.set(size);
+    // Elsewhere Rune gets a software GPU once there is a video to show.
+    window
+        .plain
+        .set(cfg!(target_os = "linux") && cx.renderer_kind().is_cpu());
     let fullscreen = cx.is_full_screen();
     if window.fullscreen.replace(fullscreen) != fullscreen {
         app::after(Duration::ZERO, nav::fullscreen_changed);
@@ -48,6 +52,10 @@ pub fn main(app: &App, cx: &mut Cx<App>) -> El {
     });
     let dark = &Kit::neutral(true);
     let size = watch(&ui.window, cx);
+    // The video thread needs it before there is a player.
+    if !ui.popout.get() {
+        ui.player.set_plain(ui.window.plain.get());
+    }
     let mut layer = Layer::new();
 
     let playing_here = ui.player_frame.is_visible() && !ui.popout.get();

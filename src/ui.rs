@@ -86,6 +86,8 @@ pub struct Window {
     pub size: Cell<(f32, f32)>,
     pub fullscreen: Cell<bool>,
     pub scale: Cell<f32>,
+    /// Whether it is drawn without a GPU.
+    pub plain: Cell<bool>,
 }
 
 pub struct Ui {
