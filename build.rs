@@ -2,13 +2,14 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
-    // The version comes from the git tag (CI passes CATHODE_VERSION explicitly
-    // for builds without .git, such as the Flatpak sandbox).
+    // The version comes from the git tag. CI passes it as CATHODE_VERSION, since git
+    // doesn't work in every build there.
     let version = std::env::var("CATHODE_VERSION")
         .ok()
         .filter(|version| !version.is_empty())
         .or_else(git_version)
         .unwrap_or_else(|| "0.0.0".to_string());
+    let version = version.strip_prefix('v').unwrap_or(&version);
 
     println!("cargo:rustc-env=CATHODE_VERSION={version}");
     println!("cargo:rerun-if-env-changed=CATHODE_VERSION");
@@ -34,8 +35,7 @@ fn git_version() -> Option<String> {
         return None;
     }
     let version = String::from_utf8(output.stdout).ok()?;
-    let version = version.trim();
-    Some(version.strip_prefix('v').unwrap_or(version).to_string())
+    Some(version.trim().to_string())
 }
 
 /// Rebuild when the checked-out tag or commit changes.

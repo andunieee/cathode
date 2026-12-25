@@ -19,6 +19,9 @@ on:
 permissions:
   contents: write
 
+env:
+  CATHODE_VERSION: ${{ github.ref_name }}
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -237,8 +240,6 @@ jobs:
           mv /var/lib/flatpak.upper /var/lib/flatpak
 
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        env:
-          CATHODE_VERSION: ${{ github.ref_name }}
         with:
           bundle: cathode-linux-x86_64-${{ github.ref_name }}.flatpak
           manifest-path: packaging/flatpak/io.github.andunieee.Cathode.yml
