@@ -253,7 +253,7 @@ struct State {
     start_paused: Option<String>,
     /// Videos to save to a collection (the name) once they are downloaded.
     pending_saves: HashMap<String, String>,
-    /// Chapter picked for a video that is still loading: where to seek to once it plays.
+    /// Where to seek to in a video that is still loading, once it plays.
     pending_seek: Option<(String, f64)>,
     /// Where each video was left, by YouTube id, whatever file it was played from.
     positions: HashMap<String, f64>,
@@ -798,19 +798,15 @@ fn chapters_of(id: &str) -> Vec<Chapter> {
 /// Fills the chapters of the player controls, and marks them on the seek bar.
 fn show_player_chapters() {
     let ui = ui::get();
-    *ui.chapters.borrow_mut() = ui
-        .player
-        .id()
-        .map(|id| chapters_of(&id))
-        .unwrap_or_default();
+    *ui.chapters.borrow_mut() = playing_id().map(|id| chapters_of(&id)).unwrap_or_default();
 }
 
 /// What the seek bar tells about the point `at` of it, from 0 to 1: the chapter and sponsor
 /// segment there, and the frame of the video there once its storyboard is made.
 pub fn seek_tooltip(at: f64) -> Option<(String, Option<Pixels>)> {
     let ui = ui::get();
-    let id = ui.player.id()?;
-    let duration = ui.player.duration();
+    let id = playing_id()?;
+    let (_, duration) = playback();
     if duration <= 0.0 {
         return None;
     }
@@ -2266,12 +2262,11 @@ pub fn set_progress_bar(visible: bool) {
 
 /// Jumps forward or back in the video.
 pub fn skip(seconds: f64) {
-    let ui = ui::get();
-    let duration = ui.player.duration();
+    let (position, duration) = playback();
     if duration > 0.0 {
         with(|state| state.chapter_stop = None);
-        let target = (ui.player.position() + seconds).clamp(0.0, duration);
-        ui.player.seek_to(target);
+        let target = (position + seconds).clamp(0.0, duration);
+        seek_to(target);
         player_message(&format!(
             "{} / {}",
             format::duration(target),
@@ -2428,6 +2423,7 @@ fn show_player(entry: &Entry) {
         None if entry.url.is_empty() => {
             remember_position();
             ui.player.stop();
+            show_unloaded();
             ui.player_status.set_text("The file is no longer there");
             ui.player_status.set_visible(true);
         }
@@ -2436,6 +2432,7 @@ fn show_player(entry: &Entry) {
             remember_position();
             ui.player.stop();
             with(|state| state.awaiting_play = Some(entry.id.clone()));
+            show_unloaded();
             ui.player_status.set_text(&downloading_status(&entry.id));
             ui.player_status.set_visible(true);
             show_pause_button(is_paused());
@@ -2443,6 +2440,17 @@ fn show_player(entry: &Entry) {
             start_download(entry.clone());
         }
     }
+}
+
+/// Brings the seek bar to a video that isn't loaded, clearing what the previous one left.
+fn show_unloaded() {
+    let ui = ui::get();
+    ui.seeking.set(false);
+    ui.storyboard.borrow_mut().clear();
+    show_sponsor_marks(Vec::new());
+    show_player_chapters();
+    refresh_captions();
+    show_position();
 }
 
 /// Writes the queue, the video in the player and where the queued videos were left off.
@@ -2557,6 +2565,7 @@ fn start_playback(entry: &Entry, path: &std::path::Path) {
         }
     });
     request_captions();
+    show_position();
     show_player_chapters();
     show_sponsor_marks(Vec::new());
     ui.storyboard.borrow_mut().clear();
@@ -2918,12 +2927,11 @@ pub fn step_frame(forward: bool) {
 
 /// Jumps to the start of the next chapter, or of the current one if it was left a while ago.
 pub fn step_chapter(direction: i32) {
-    let ui = ui::get();
-    let Some(id) = ui.player.id() else {
+    let Some(id) = playing_id() else {
         return;
     };
     let chapters = chapters_of(&id);
-    let position = ui.player.position();
+    let (position, _) = playback();
     let current = chapters
         .iter()
         .rposition(|chapter| chapter.start <= position);
@@ -2936,10 +2944,10 @@ pub fn step_chapter(direction: i32) {
     };
     match target {
         Some(i) if i < chapters.len() => {
-            ui.player.seek_to(chapters[i].start);
+            seek_to(chapters[i].start);
             player_message(&chapters[i].title);
         }
-        _ if direction < 0 => ui.player.seek_to(0.0),
+        _ if direction < 0 => seek_to(0.0),
         _ => {}
     }
 }
@@ -2976,11 +2984,79 @@ pub fn queue_step(direction: i32) {
 }
 
 pub fn seek(fraction: f64) {
-    let ui = ui::get();
-    let duration = ui.player.duration();
+    let (_, duration) = playback();
     if duration > 0.0 {
         with(|state| state.chapter_stop = None);
-        ui.player.seek_to(fraction * duration);
+        seek_to(fraction * duration);
+    }
+}
+
+/// Where the chosen video is, or will start once it loads, and how long it is.
+fn playback() -> (f64, f64) {
+    let player = &ui::get().player;
+    let Some(entry) = with(|state| state.playing.clone()) else {
+        return (0.0, 0.0);
+    };
+    let loaded = player.id().as_deref() == Some(&entry.id);
+    let duration = if loaded { player.duration() } else { 0.0 };
+    let pending = with(|state| {
+        state
+            .pending_seek
+            .as_ref()
+            .filter(|(id, _)| *id == entry.id)
+            .map(|(_, start)| *start)
+    });
+    if duration > 0.0 {
+        return (pending.unwrap_or_else(|| player.position()), duration);
+    }
+
+    with(|state| {
+        let start = pending
+            .or_else(|| state.positions.get(&entry.id).copied())
+            .unwrap_or(0.0);
+        let duration = entry.duration.or_else(|| {
+            let key = Page::Video(entry.clone()).key();
+            state.infos.get(&key).and_then(|info| info.entry.duration)
+        });
+        (start, duration.unwrap_or(0.0))
+    })
+}
+
+/// Moves the chosen video, or where it will start if it isn't loaded yet.
+fn seek_to(seconds: f64) {
+    let player = &ui::get().player;
+    let Some(id) = playing_id() else {
+        return;
+    };
+    if player.id().as_deref() == Some(&id) && player.duration() > 0.0 {
+        with(|state| state.pending_seek = None);
+        player.seek_to(seconds);
+        return;
+    }
+    with(|state| {
+        state.positions.insert(id.clone(), seconds);
+        state.pending_seek = Some((id.clone(), seconds));
+    });
+    show_position();
+    refresh_queue_status(&id);
+}
+
+fn show_position() {
+    let ui = ui::get();
+    let (position, duration) = playback();
+    ui.duration.set(duration);
+    ui.time_label.set_text(&format!(
+        "{} / {}",
+        format::duration(position),
+        format::duration(duration)
+    ));
+    // Don't fight the user dragging the slider.
+    if !ui.seeking.get() {
+        ui.seek.set(if duration > 0.0 {
+            position / duration
+        } else {
+            0.0
+        });
     }
 }
 
@@ -3159,6 +3235,7 @@ pub fn tick() {
     if ui.player.id().is_none() {
         return;
     }
+    show_position();
     let (position, duration) = (ui.player.position(), ui.player.duration());
     if duration > 0.0 {
         let id = ui.player.id();
@@ -3179,12 +3256,6 @@ pub fn tick() {
         with(|state| state.chapter_stop = None);
         ui.player.set_paused(true);
     }
-    ui.duration.set(duration);
-    ui.time_label.set_text(&format!(
-        "{} / {}",
-        format::duration(position),
-        format::duration(duration)
-    ));
     if let Some(id) = ui.player.id() {
         refresh_queue_status(&id);
         if duration > 0.0 && position > WATCHED_SECONDS {
@@ -3193,10 +3264,6 @@ pub fn tick() {
         if duration > 0.0 && position >= duration * WATCHED_FRACTION {
             watched_through(&id);
         }
-    }
-    // Don't fight the user dragging the slider.
-    if duration > 0.0 && !ui.seeking.get() {
-        ui.seek.set(position / duration);
     }
     ui.paused.set(ui.player.is_paused());
 
@@ -3241,7 +3308,7 @@ fn play_next_in_queue() {
 pub fn remote_status() -> crate::remote::Status {
     let ui = ui::get();
     let paused = is_paused();
-    let (position, duration) = (ui.player.position(), ui.player.duration());
+    let (position, duration) = playback();
     let (volume, speed) = (ui.volume.get(), ui::current_speed());
     let (captions, caption) = {
         let (tracks, selected) = &*ui.caption_tracks.borrow();
@@ -3270,9 +3337,7 @@ pub fn remote_status() -> crate::remote::Status {
             .map(crate::remote::hit)
             .collect()
     };
-    let chapters = ui
-        .player
-        .id()
+    let chapters = playing_id()
         .map(|id| chapters_of(&id))
         .unwrap_or_default()
         .into_iter()
@@ -5107,7 +5172,7 @@ pub fn handle(response: Response) {
                         cache::record(&info.entry);
                     }
 
-                    let playing = ui.player.id().is_some_and(|id| format!("v:{id}") == key);
+                    let playing = playing_id().is_some_and(|id| format!("v:{id}") == key);
                     let entry = info.entry.clone();
                     with(|state| state.infos.insert(key, info));
                     if on_page && let Page::Video(shown) = current() {
@@ -5125,6 +5190,7 @@ pub fn handle(response: Response) {
                     }
                     if playing {
                         show_player_chapters();
+                        show_position();
                     }
                     if unknown && matches!(current(), Page::Cache) {
                         show_cache();
