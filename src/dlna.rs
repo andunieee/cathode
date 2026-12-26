@@ -1,5 +1,5 @@
-//! Shows the videos on disk to the DLNA players of the network, like TVs, VLC and Kodi. They find
-//! Cathode with SSDP and list the videos with SOAP. The files come from `media`.
+//! Shows the videos of `catalog` to the DLNA players of the network, like TVs, VLC and Kodi. They
+//! find Cathode with SSDP, and list and search the videos with SOAP. The files come from `media`.
 
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -13,8 +13,8 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::Notify;
 
-use crate::media::{self, Folder, Item};
-use crate::settings;
+use crate::catalog::{self, Folder, Item, Listing};
+use crate::{media, settings};
 
 /// Files can be read from any byte, are not converted, and are streamed.
 pub const FEATURES: &str =
@@ -300,6 +300,21 @@ const DIRECTORY_ACTIONS: &[Action] = &[
         ],
     ),
     (
+        "Search",
+        &[
+            ("ContainerID", true, "A_ARG_TYPE_ObjectID"),
+            ("SearchCriteria", true, "A_ARG_TYPE_SearchCriteria"),
+            ("Filter", true, "A_ARG_TYPE_Filter"),
+            ("StartingIndex", true, "A_ARG_TYPE_Index"),
+            ("RequestedCount", true, "A_ARG_TYPE_Count"),
+            ("SortCriteria", true, "A_ARG_TYPE_SortCriteria"),
+            ("Result", false, "A_ARG_TYPE_Result"),
+            ("NumberReturned", false, "A_ARG_TYPE_Count"),
+            ("TotalMatches", false, "A_ARG_TYPE_Count"),
+            ("UpdateID", false, "A_ARG_TYPE_UpdateID"),
+        ],
+    ),
+    (
         "GetSearchCapabilities",
         &[("SearchCaps", false, "SearchCapabilities")],
     ),
@@ -465,17 +480,22 @@ pub async fn control(Path(name): Path<String>, headers: HeaderMap, body: String)
             Ok(answers) => (DIRECTORY, answers),
             Err((code, description)) => return failure(code, description),
         },
+        ("ContentDirectory", "Search") => match search(&body, &format!("http://{host}")).await {
+            Ok(answers) => (DIRECTORY, answers),
+            Err((code, description)) => return failure(code, description),
+        },
         ("ContentDirectory", "GetSearchCapabilities") => {
-            (DIRECTORY, vec![("SearchCaps", String::new())])
+            let properties = "dc:title,dc:creator,upnp:artist,upnp:class";
+            (DIRECTORY, vec![("SearchCaps", properties.to_string())])
         }
         ("ContentDirectory", "GetSortCapabilities") => {
             (DIRECTORY, vec![("SortCaps", String::new())])
         }
         ("ContentDirectory", "GetSystemUpdateID") => {
-            let Some(folders) = media::library().await else {
+            let Some(listings) = catalog::recent().await else {
                 return failure(501, "Action Failed");
             };
-            (DIRECTORY, vec![("Id", version(&folders).to_string())])
+            (DIRECTORY, vec![("Id", version(&listings).to_string())])
         }
         ("ConnectionManager", "GetProtocolInfo") => {
             let source = [
@@ -522,91 +542,151 @@ pub async fn control(Path(name): Path<String>, headers: HeaderMap, body: String)
 }
 
 /// A number that changes along with what is listed.
-fn version(folders: &[Folder]) -> u32 {
+fn version(listings: &[Listing]) -> u32 {
     let mut hasher = DefaultHasher::new();
-    for folder in folders {
-        folder.id.hash(&mut hasher);
-        folder.title.hash(&mut hasher);
-        for item in &folder.items {
-            item.key.hash(&mut hasher);
-            item.entry.title.hash(&mut hasher);
+    for listing in listings {
+        for folder in &listing.folders {
+            (&folder.id, &folder.title, folder.count).hash(&mut hasher);
+        }
+        for item in &listing.items {
+            (&item.key, item.title()).hash(&mut hasher);
         }
     }
     hasher.finish() as u32
 }
 
-async fn browse(body: &str, base: &str) -> Result<Vec<(&'static str, String)>, Failure> {
-    let id = element(body, "ObjectID").ok_or((402, "Invalid Args"))?;
-    let metadata = element(body, "BrowseFlag").as_deref() == Some("BrowseMetadata");
+/// The part of the objects a player asks for, as it goes in the answer.
+fn page(body: &str, total: usize, object: impl Fn(usize) -> String) -> Vec<(&'static str, String)> {
     let number = |name: &str| {
         element(body, name)
             .and_then(|number| number.parse::<usize>().ok())
             .unwrap_or(0)
     };
-    let (start, count) = (number("StartingIndex"), number("RequestedCount"));
-    let Some(folders) = media::library().await else {
-        return Err((501, "Action Failed"));
+    let start = number("StartingIndex").min(total);
+    let count = match number("RequestedCount") {
+        0 => total - start,
+        count => count.min(total - start),
     };
-    let objects = objects(&folders, &id, metadata, base).ok_or((701, "No such object"))?;
-    let total = objects.len();
-    let count = if count == 0 { total } else { count };
-    let shown: Vec<String> = objects.into_iter().skip(start).take(count).collect();
     let result = format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
          xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" \
          xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\">{}</DIDL-Lite>",
-        shown.concat()
+        (start..start + count).map(object).collect::<String>()
     );
-    Ok(vec![
+    vec![
         ("Result", result),
-        ("NumberReturned", shown.len().to_string()),
+        ("NumberReturned", count.to_string()),
         ("TotalMatches", total.to_string()),
-        ("UpdateID", version(&folders).to_string()),
-    ])
+    ]
 }
 
-/// The object with this id, or what is inside it.
-fn objects(folders: &[Folder], id: &str, metadata: bool, base: &str) -> Option<Vec<String>> {
-    if id == "0" {
-        return Some(if metadata {
-            vec![container("0", "-1", "Cathode", folders.len())]
-        } else {
-            folders.iter().map(folder_object).collect()
-        });
-    }
-    if let Some((folder, key)) = id.split_once('/') {
-        let folder = folders.iter().find(|other| other.id == folder)?;
-        let item = folder.items.iter().find(|item| item.key == key)?;
-        return Some(if metadata {
-            vec![video_object(folder, item, base)]
-        } else {
-            Vec::new()
-        });
-    }
-    let folder = folders.iter().find(|folder| folder.id == id)?;
-    Some(if metadata {
-        vec![folder_object(folder)]
-    } else {
-        folder
-            .items
-            .iter()
-            .map(|item| video_object(folder, item, base))
-            .collect()
-    })
+async fn browse(body: &str, base: &str) -> Result<Vec<(&'static str, String)>, Failure> {
+    let id = element(body, "ObjectID").ok_or((402, "Invalid Args"))?;
+    let metadata = element(body, "BrowseFlag").as_deref() == Some("BrowseMetadata");
+    let (folder, key) = match id.split_once('/') {
+        Some((folder, key)) => (folder, Some(key)),
+        None => (id.as_str(), None),
+    };
+    let listing = catalog::listing(folder)
+        .await
+        .ok_or((501, "Action Failed"))?
+        .ok_or((701, "No such object"))?;
+    let mut answers = match (key, metadata) {
+        (Some(key), _) => {
+            let item = listing
+                .items
+                .iter()
+                .find(|item| item.key == key)
+                .ok_or((701, "No such object"))?;
+            page(body, metadata as usize, |_| video_object(item, base))
+        }
+        (None, true) => page(body, 1, |_| folder_object(&listing.folder)),
+        (None, false) => {
+            let folders = listing.folders.len();
+            page(body, folders + listing.items.len(), |index| {
+                match listing.folders.get(index) {
+                    Some(folder) => folder_object(folder),
+                    None => video_object(&listing.items[index - folders], base),
+                }
+            })
+        }
+    };
+    answers.push(("UpdateID", version(&[listing]).to_string()));
+    Ok(answers)
 }
 
-fn container(id: &str, parent: &str, title: &str, count: usize) -> String {
-    format!(
-        "<container id=\"{id}\" parentID=\"{parent}\" restricted=\"1\" childCount=\"{count}\">\
-         <dc:title>{}</dc:title><upnp:class>object.container.storageFolder</upnp:class>\
-         </container>",
-        escape(title)
-    )
+/// The words looked for by criteria like `dc:title contains "cats"`, or `None` if they are for
+/// something other than videos.
+fn query(criteria: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut found: Vec<String> = Vec::new();
+    let mut classes: Vec<String> = Vec::new();
+    let mut letters = criteria.chars();
+    while let Some(letter) = letters.next() {
+        if letter != '"' {
+            plain.push(letter);
+            continue;
+        }
+        let mut value = String::new();
+        while let Some(letter) = letters.next() {
+            match letter {
+                '"' => break,
+                '\\' => value.extend(letters.next()),
+                letter => value.push(letter),
+            }
+        }
+        let mut before = plain
+            .rsplit(|letter: char| letter.is_whitespace() || letter == '(')
+            .filter(|word| !word.is_empty());
+        let (operator, property) = (before.next(), before.next());
+        match (property, operator) {
+            (Some("upnp:class"), _) => classes.push(value),
+            (Some("dc:title" | "dc:creator" | "upnp:artist"), Some("contains" | "="))
+                if !found.contains(&value) =>
+            {
+                found.push(value)
+            }
+            _ => {}
+        }
+        plain.clear();
+    }
+    let videos = classes.is_empty()
+        || classes.iter().any(|class| {
+            class.starts_with("object.item.videoItem")
+                || "object.item.videoItem".starts_with(class.as_str())
+        });
+    videos.then(|| found.join(" ").trim().to_string())
+}
+
+async fn search(body: &str, base: &str) -> Result<Vec<(&'static str, String)>, Failure> {
+    let folder = element(body, "ContainerID").ok_or((402, "Invalid Args"))?;
+    let criteria = element(body, "SearchCriteria").ok_or((402, "Invalid Args"))?;
+    let items = match query(&criteria) {
+        Some(query) => catalog::search(&folder, &query)
+            .await
+            .ok_or((501, "Action Failed"))?
+            .ok_or((710, "No such container"))?,
+        None => Vec::new(),
+    };
+    let mut answers = page(body, items.len(), |index| video_object(&items[index], base));
+    answers.push(("UpdateID", "0".to_string()));
+    Ok(answers)
 }
 
 fn folder_object(folder: &Folder) -> String {
-    container(&folder.id, "0", &folder.title, folder.items.len())
+    let count = folder
+        .count
+        .map(|count| format!(" childCount=\"{count}\""))
+        .unwrap_or_default();
+    format!(
+        "<container id=\"{}\" parentID=\"{}\" restricted=\"1\" searchable=\"1\"{count}>\
+         <dc:title>{}</dc:title><upnp:class>object.container.storageFolder</upnp:class>\
+         </container>",
+        folder.id,
+        folder.parent,
+        escape(&folder.title)
+    )
 }
 
 fn clock(seconds: f64) -> String {
@@ -619,12 +699,11 @@ fn clock(seconds: f64) -> String {
     )
 }
 
-fn video_object(folder: &Folder, item: &Item, base: &str) -> String {
-    let (key, entry) = (&item.key, &item.entry);
+fn video_object(item: &Item, base: &str) -> String {
+    let (folder, key, entry) = (&item.folder, &item.key, &item.entry);
     let mut object = format!(
-        "<item id=\"{0}/{key}\" parentID=\"{0}\" restricted=\"1\"><dc:title>{1}</dc:title>",
-        folder.id,
-        escape(&entry.title)
+        "<item id=\"{folder}/{key}\" parentID=\"{folder}\" restricted=\"1\"><dc:title>{}</dc:title>",
+        escape(&item.title())
     );
     if !entry.channel.is_empty() {
         let channel = escape(&entry.channel);
@@ -637,27 +716,32 @@ fn video_object(folder: &Folder, item: &Item, base: &str) -> String {
     if !entry.url.is_empty() {
         let _ = write!(
             object,
-            "<upnp:albumArtURI>{base}/art/{key}.jpg</upnp:albumArtURI>"
+            "<upnp:albumArtURI>{base}/art/{folder}/{key}.jpg</upnp:albumArtURI>"
         );
     }
-    let mime = media::mime(&item.path);
+    let path = item.path.as_deref();
+    let mime = path.map_or("video/mp4", media::mime);
     let _ = write!(object, "<res protocolInfo=\"http-get:*:{mime}:{FEATURES}\"");
-    if let Ok(metadata) = std::fs::metadata(&item.path) {
+    if let Some(Ok(metadata)) = path.map(std::fs::metadata) {
         let _ = write!(object, " size=\"{}\"", metadata.len());
     }
     if let Some(duration) = entry.duration {
         let _ = write!(object, " duration=\"{}\"", clock(duration));
     }
-    let extension = item
-        .path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let _ = write!(object, ">{base}/media/{key}.{}</res>", escape(&extension));
-    for (language, _) in crate::cache::caption_files(&item.path) {
+    let extension = path
+        .and_then(|path| path.extension())
+        .map_or("mp4".to_string(), |extension| {
+            extension.to_string_lossy().to_lowercase()
+        });
+    let _ = write!(
+        object,
+        ">{base}/media/{folder}/{key}.{}</res>",
+        escape(&extension)
+    );
+    for (language, _) in path.map_or(Vec::new(), crate::cache::caption_files) {
         let _ = write!(
             object,
-            "<res protocolInfo=\"http-get:*:text/vtt:*\">{base}/captions/{key}/{}.vtt</res>",
+            "<res protocolInfo=\"http-get:*:text/vtt:*\">{base}/captions/{folder}/{key}/{}.vtt</res>",
             escape(&language)
         );
     }
@@ -692,22 +776,40 @@ mod tests {
     fn videos_are_listed() {
         let mut entry = crate::collections::local_entry(std::path::Path::new("/a/One & two.mp4"));
         entry.duration = Some(3661.0);
-        let folders = [Folder {
-            id: "queue".to_string(),
-            title: "Queue".to_string(),
-            items: vec![Item {
-                key: "abc".to_string(),
-                entry,
-                path: "/a/One & two.mp4".into(),
-            }],
-        }];
-        let listed = objects(&folders, "queue", false, "http://1.2.3.4:5").unwrap();
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].contains("<dc:title>One &amp; two</dc:title>"));
-        assert!(listed[0].contains("duration=\"1:01:01.000\""));
-        assert!(listed[0].contains(">http://1.2.3.4:5/media/abc.mp4</res>"));
-        assert!(objects(&folders, "queue/abc", true, "").is_some());
-        assert!(objects(&folders, "queue/other", true, "").is_none());
-        assert!(objects(&folders, "other", false, "").is_none());
+        let item = Item {
+            folder: "queue".to_string(),
+            key: "abc".to_string(),
+            entry,
+            path: Some("/a/One & two.mp4".into()),
+            marked: true,
+        };
+        let listed = video_object(&item, "http://1.2.3.4:5");
+        assert!(listed.contains("<dc:title>&lt;cached&gt; One &amp; two</dc:title>"));
+        assert!(listed.contains("duration=\"1:01:01.000\""));
+        assert!(listed.contains(">http://1.2.3.4:5/media/queue/abc.mp4</res>"));
+    }
+
+    #[test]
+    fn only_the_page_asked_for_is_given() {
+        let body = "<StartingIndex>2</StartingIndex><RequestedCount>5</RequestedCount>";
+        let page = page(body, 4, |index| index.to_string());
+        assert!(page[0].1.contains(">23</DIDL-Lite>"));
+        assert_eq!((page[1].1.as_str(), page[2].1.as_str()), ("2", "4"));
+    }
+
+    #[test]
+    fn criteria_are_understood() {
+        let video = r#"upnp:class derivedfrom "object.item.videoItem" and "#;
+        let words = |rest: &str| query(&format!("{video}{rest}"));
+        assert_eq!(
+            words(r#"(dc:title contains "a \"b\"" or upnp:artist contains "c")"#).as_deref(),
+            Some(r#"a "b" c"#)
+        );
+        assert_eq!(
+            words(r#"(dc:title contains "a" or dc:creator contains "a")"#).as_deref(),
+            Some("a")
+        );
+        assert_eq!(query("*").as_deref(), Some(""));
+        assert_eq!(query(r#"upnp:class = "object.item.audioItem""#), None);
     }
 }

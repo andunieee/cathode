@@ -5,6 +5,7 @@ mod allowed;
 mod app;
 mod cache;
 mod cast;
+mod catalog;
 mod channels;
 mod clock;
 mod collections;

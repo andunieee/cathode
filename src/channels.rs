@@ -109,16 +109,26 @@ fn save(id: &str, channel: &Channel) {
 
 /// A channel, read from its file the first time.
 fn channel<'a>(state: &'a mut State, id: &str) -> &'a mut Channel {
-    state.channels.entry(id.to_string()).or_insert_with(|| {
-        let path = path(id);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Channel::default();
-        };
-        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            crate::log::warning!("Cannot read {}: {error}", path.display());
-            Channel::default()
-        })
+    state
+        .channels
+        .entry(id.to_string())
+        .or_insert_with(|| read(id))
+}
+
+fn read(id: &str) -> Channel {
+    let path = path(id);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Channel::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        crate::log::warning!("Cannot read {}: {error}", path.display());
+        Channel::default()
     })
+}
+
+/// The videos in the file of a channel, from any thread.
+pub fn saved_videos(id: &str) -> Vec<Entry> {
+    read(id).videos
 }
 
 /// Whether all the videos of the channel were listed once, so only new ones are to be asked for.

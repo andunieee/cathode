@@ -899,9 +899,9 @@ fn play_chapter_of(entry: Entry, index: usize) {
 
 /// The file of a video that is on disk: a file played directly (its id is the path), cached or
 /// in a collection.
-fn local_path(id: &str) -> Option<PathBuf> {
-    if let Some(path) = id.strip_prefix(collections::LOCAL_PREFIX) {
-        return Some(PathBuf::from(path)).filter(|path| path.exists());
+pub fn local_path(id: &str) -> Option<PathBuf> {
+    if id.starts_with(collections::LOCAL_PREFIX) {
+        return collections::local_path(id);
     }
     cache::find_size(id, wanted_size(id))
         .or_else(|| cache::find(id))
@@ -937,7 +937,7 @@ fn page_allowed(page: &Page) -> bool {
 
 /// Whether Shorts should be left out of channel listings: always if the general setting says
 /// so, or only while the restricted mode is on if that is what its own setting says.
-fn shorts_hidden() -> bool {
+pub fn shorts_hidden() -> bool {
     settings::get().hide_shorts || (profile::restricted() && profile::hides_shorts())
 }
 
@@ -2163,7 +2163,11 @@ fn cleanup_partials() {
     }
 }
 
-fn start_download(entry: Entry) {
+pub fn is_downloading(id: &str) -> bool {
+    with(|state| state.inflight.contains_key(id))
+}
+
+pub fn start_download(entry: Entry) {
     let height = wanted_size(&entry.id);
     crate::log::info!("starting the download of {} at {height:?}", entry.id);
     let start = with(|state| {
@@ -3897,15 +3901,8 @@ fn queue_subtitle(id: &str, status: String, playing: Option<&str>) -> String {
 }
 
 /// The videos of the queue that are on disk.
-pub fn queue_files() -> Vec<(Entry, PathBuf)> {
-    let queued: Vec<Entry> = with(|state| state.queue.iter().map(|i| i.entry.clone()).collect());
-    queued
-        .into_iter()
-        .filter_map(|entry| {
-            let path = local_path(&entry.id)?;
-            Some((entry, path))
-        })
-        .collect()
+pub fn queue_entries() -> Vec<Entry> {
+    with(|state| state.queue.iter().map(|i| i.entry.clone()).collect())
 }
 
 /// The video chosen to play, which may still be downloading, unlike the one loaded in the player.
@@ -4362,7 +4359,7 @@ fn request_videos(id: &str, name: &str) {
 
 /// The channels the refreshes keep up to date, as `(id, name)`: the subscriptions, or the
 /// channels the restricted mode allows while it is on, which stand for them there.
-fn kept_up_channels() -> Vec<(String, String)> {
+pub fn kept_up_channels() -> Vec<(String, String)> {
     if profile::restricted() {
         profile::read(|profile| {
             profile
@@ -5177,6 +5174,9 @@ pub fn handle(response: Response) {
     };
     // Nor are the listings of the searches of what the restricted mode allows.
     let Some(response) = crate::allowed::intercept(response) else {
+        return;
+    };
+    let Some(response) = crate::catalog::intercept(response) else {
         return;
     };
     let ui = ui::get();

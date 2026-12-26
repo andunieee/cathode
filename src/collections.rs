@@ -259,6 +259,13 @@ fn find_videos(folder: &Path, found: &mut Vec<PathBuf>) {
 /// The id videos that are just a file get. It tells them from YouTube videos.
 pub const LOCAL_PREFIX: &str = "file:";
 
+/// The file a video that was imported stands for, if it is still there.
+pub fn local_path(id: &str) -> Option<PathBuf> {
+    id.strip_prefix(LOCAL_PREFIX)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
 pub fn local_entry(path: &Path) -> Entry {
     Entry {
         id: format!("{LOCAL_PREFIX}{}", path.display()),

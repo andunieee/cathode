@@ -1,5 +1,5 @@
-//! Serves the videos on disk over HTTP to other devices in the network: all of them to DLNA
-//! players when that is turned on, see `dlna`, and the one being cast to a Chromecast.
+//! Serves videos over HTTP to other devices in the network: those of `catalog` to DLNA players when
+//! that is turned on, see `dlna`, and the one being cast to a Chromecast.
 
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -11,15 +11,15 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as Segments, Request};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+use crate::catalog::Item;
 use crate::fetch::Entry;
-use crate::{cache, collections, dlna, nav, profile, settings};
+use crate::{cache, catalog, dlna, nav, settings};
 
 /// The port tried first, so that a firewall can be opened for it.
 pub const PORT: u16 = 17890;
@@ -27,18 +27,9 @@ pub const PORT: u16 = 17890;
 /// How long to wait for the main thread.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
-pub struct Item {
-    /// Names the file in addresses without telling where it is.
-    pub key: String,
-    pub entry: Entry,
-    pub path: PathBuf,
-}
-
-pub struct Folder {
-    pub id: String,
-    pub title: String,
-    pub items: Vec<Item>,
-}
+/// How many videos the players can have downloading: some open all they list to look into them.
+const DOWNLOADS_MAX: usize = 2;
+const DOWNLOAD_POLL: Duration = Duration::from_secs(1);
 
 struct CastFile {
     token: String,
@@ -54,6 +45,8 @@ static SHARING: AtomicBool = AtomicBool::new(false);
 static CAST_FILE: Mutex<Option<CastFile>> = Mutex::new(None);
 
 thread_local! {
+    /// The downloads started for the players.
+    static DOWNLOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static SERVER: RefCell<Option<Server>> = const { RefCell::new(None) };
 }
 
@@ -65,7 +58,7 @@ pub fn init() {
     }
 }
 
-/// Lets the players in the network list and play the videos on disk.
+/// Lets the players in the network list, search and play the videos of `catalog`.
 pub fn share() -> Result<(), String> {
     let port = ensure()?;
     dlna::start(port)?;
@@ -164,64 +157,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A short name for `text`, always the same one.
-fn key_of(text: &str) -> String {
-    hex(&Sha256::digest(text.as_bytes())[..10])
-}
-
-fn item(entry: Entry, path: PathBuf) -> Item {
-    Item {
-        key: key_of(&path.to_string_lossy()),
-        entry,
-        path,
-    }
-}
-
-/// What is shared, on the main thread. The restricted mode only shares what it allows.
-fn folders() -> Vec<Folder> {
-    let mut folders = vec![
-        Folder {
-            id: "queue".to_string(),
-            title: "Queue".to_string(),
-            items: nav::queue_files()
-                .into_iter()
-                .map(|(entry, path)| item(entry, path))
-                .collect(),
-        },
-        Folder {
-            id: "downloaded".to_string(),
-            title: "Downloaded".to_string(),
-            items: cache::scan()
-                .into_iter()
-                .map(|video| item(video.entry, video.path))
-                .collect(),
-        },
-    ];
-    for (name, _) in collections::counts() {
-        if profile::restricted() && !profile::allows_collection(&name) {
-            continue;
-        }
-        let Some(collection) = collections::get(&name) else {
-            continue;
-        };
-        folders.push(Folder {
-            id: format!("collection-{}", key_of(&name)),
-            title: name,
-            items: collection
-                .videos
-                .into_iter()
-                .filter(|video| video.path.exists())
-                .map(|video| item(video.entry, video.path))
-                .collect(),
-        });
-    }
-    for folder in &mut folders {
-        folder.items.retain(|item| nav::video_allowed(&item.entry));
-    }
-    folders
-}
-
-async fn on_main<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub async fn on_main<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (sender, answer) = tokio::sync::oneshot::channel();
     crate::app::invoke(move || {
         let _ = sender.send(ask());
@@ -229,19 +165,8 @@ async fn on_main<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) ->
     tokio::time::timeout(ANSWER_WAIT, answer).await.ok()?.ok()
 }
 
-pub async fn library() -> Option<Vec<Folder>> {
-    on_main(folders).await
-}
-
-async fn find(key: String) -> Option<Item> {
-    if !SHARING.load(Ordering::Relaxed) {
-        return None;
-    }
-    library()
-        .await?
-        .into_iter()
-        .flat_map(|folder| folder.items)
-        .find(|item| item.key == key)
+async fn find(folder: &str, name: &str) -> Option<Item> {
+    catalog::find(folder, name.split('.').next().unwrap_or_default()).await
 }
 
 pub fn mime(path: &Path) -> &'static str {
@@ -264,9 +189,9 @@ fn router() -> Router {
         .route("/control/{name}", post(dlna::control))
         .route("/events/{name}", any(dlna::events))
         .route("/icon.png", get(icon))
-        .route("/media/{file}", get(video))
-        .route("/captions/{key}/{file}", get(captions))
-        .route("/art/{file}", get(art))
+        .route("/media/{folder}/{file}", get(video))
+        .route("/captions/{folder}/{key}/{file}", get(captions))
+        .route("/art/{folder}/{file}", get(art))
         .layer(middleware::from_fn(only_sharing));
     Router::new()
         .route("/cast/{token}/{file}", get(cast))
@@ -331,12 +256,57 @@ async fn file(path: &Path, mime: &'static str, request: Request) -> Response {
     }
 }
 
-async fn video(Segments(name): Segments<String>, request: Request) -> Response {
-    let key = name.split('.').next().unwrap_or_default().to_string();
-    let Some(item) = find(key).await else {
+/// Starts the download of a video for a player, unless there are too many going on.
+fn download(entry: Entry) -> bool {
+    if nav::local_path(&entry.id).is_some() || nav::is_downloading(&entry.id) {
+        return true;
+    }
+    DOWNLOADS.with_borrow_mut(|downloads| {
+        downloads.retain(|id| nav::is_downloading(id));
+        if downloads.len() >= DOWNLOADS_MAX {
+            return false;
+        }
+        downloads.push(entry.id.clone());
+        nav::start_download(entry);
+        true
+    })
+}
+
+/// Waits for the download of a video. The player may not, the download goes on without it.
+async fn downloaded(entry: Entry) -> Option<PathBuf> {
+    let id = entry.id.clone();
+    if !on_main(move || download(entry)).await? {
+        return None;
+    }
+    loop {
+        let id = id.clone();
+        let (path, downloading) =
+            on_main(move || (nav::local_path(&id), nav::is_downloading(&id))).await?;
+        if !downloading {
+            return path;
+        }
+        tokio::time::sleep(DOWNLOAD_POLL).await;
+    }
+}
+
+async fn video(Segments((folder, name)): Segments<(String, String)>, request: Request) -> Response {
+    let Some(item) = find(&folder, &name).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut response = file(&item.path, mime(&item.path), request).await;
+    let mut response = match item.path {
+        Some(path) => file(&path, mime(&path), request).await,
+        // Only asking about a video doesn't download it.
+        None if request.method() == Method::HEAD => {
+            [(header::CONTENT_TYPE, "video/mp4")].into_response()
+        }
+        None => match downloaded(item.entry).await {
+            Some(path) => file(&path, mime(&path), request).await,
+            None => {
+                let retry = [(header::RETRY_AFTER, "10")];
+                return (StatusCode::SERVICE_UNAVAILABLE, retry).into_response();
+            }
+        },
+    };
     let headers = response.headers_mut();
     headers.insert(
         "contentfeatures.dlna.org",
@@ -360,16 +330,18 @@ async fn caption_file(video: &Path, name: &str, request: Request) -> Response {
     }
 }
 
-async fn captions(Segments((key, name)): Segments<(String, String)>, request: Request) -> Response {
-    match find(key).await {
-        Some(item) => caption_file(&item.path, &name, request).await,
+async fn captions(
+    Segments((folder, key, name)): Segments<(String, String, String)>,
+    request: Request,
+) -> Response {
+    match find(&folder, &key).await.and_then(|item| item.path) {
+        Some(path) => caption_file(&path, &name, request).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn art(Segments(name): Segments<String>) -> Response {
-    let key = name.split('.').next().unwrap_or_default().to_string();
-    let Some(item) = find(key).await else {
+async fn art(Segments((folder, name)): Segments<(String, String)>) -> Response {
+    let Some(item) = find(&folder, &name).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match crate::fetch::thumbnail_file(&item.entry.id).await {

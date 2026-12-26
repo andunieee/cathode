@@ -637,7 +637,7 @@ fn network(k: &Kit, current: &Settings) -> El {
     let mut server = vec![switch(
         k,
         "Media server (DLNA)",
-        "Smart TVs, VLC, Kodi and other players can list and play the queue, the downloaded videos and the collections. Anyone in your network can, there is no password",
+        "Smart TVs, VLC, Kodi and other players can list and play the queue, the downloaded videos, the subscriptions and the collections, and search YouTube. What they play is downloaded here first. Anyone in your network can, there is no password",
         current.media_server,
         preferences::set_media_server,
     )];
