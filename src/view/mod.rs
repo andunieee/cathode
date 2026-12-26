@@ -442,15 +442,15 @@ fn player_key(key: &Key, shift: bool) -> bool {
     if !ui.player_frame.is_visible() {
         return false;
     }
-    // While the video downloads there is nothing to control yet, but it can fill the window.
+    // While the video downloads it can only be paused or fill the window.
     let loaded = ui.player.id().is_some();
     if let Key::Text(typed) = key {
         match typed.as_str() {
             "F" => nav::toggle_theater(),
             "f" if shift => nav::toggle_theater(),
             "f" => nav::toggle_fullscreen(),
-            _ if !loaded => return false,
             " " | "p" | "P" => nav::toggle_pause(),
+            _ if !loaded => return false,
             "?" => nav::toggle_shortcuts(),
             "m" | "M" => nav::toggle_mute(),
             "c" | "C" => nav::toggle_captions(),
