@@ -39,6 +39,7 @@ icons! {
     THEATER = r#"<path d="M1.8 4H14.2V12H1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>"#;
     POPOUT = r#"<path d="M7 3.2H2.8V13.2H12.8V9M9.4 2.8H13.2V6.6M13 3L7.6 8.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
     POPIN = r#"<path d="M7 3.2H2.8V13.2H12.8V9M11.4 8.4H7.6V4.6M7.8 8.2L13.2 2.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
+    CAST = r#"<path d="M2.2 5.5V3.2H13.8V12.8H9.6M2.2 7.8A5 5 0 0 1 7.2 12.8M2.2 10.3A2.5 2.5 0 0 1 4.7 12.8M2.3 12.7H2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
     PHONE = r#"<path d="M4.8 1.8H11.2V14.2H4.8ZM7.4 12.1H8.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
     THEME = r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/>"#;
 }

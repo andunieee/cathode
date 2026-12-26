@@ -20,6 +20,7 @@ const MEDIA_EXTENSIONS: [&str; 12] = [
 
 pub struct CachedVideo {
     pub entry: Entry,
+    pub path: PathBuf,
     /// The file name without its extension: the id, plus the size for the other sizes of a video.
     pub stem: String,
     /// The size of a video that was downloaded at one other than the usual, `0` for the best.
@@ -248,6 +249,7 @@ pub fn scan() -> Vec<CachedVideo> {
 
             CachedVideo {
                 entry,
+                path,
                 stem,
                 height,
                 size: metadata.as_ref().map_or(0, |m| m.len()),

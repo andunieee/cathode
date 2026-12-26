@@ -4,6 +4,7 @@
 mod allowed;
 mod app;
 mod cache;
+mod cast;
 mod channels;
 mod clock;
 mod collections;
@@ -11,6 +12,7 @@ mod controls;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod dialog;
+mod dlna;
 mod extension;
 mod fetch;
 mod filter;
@@ -19,6 +21,7 @@ mod history;
 mod instance;
 mod library;
 mod log;
+mod media;
 mod muted;
 mod nav;
 mod paths;
@@ -50,6 +53,7 @@ fn start(primary: instance::Primary, targets: &[String]) {
     let requests = fetch::spawn(|response| app::invoke(move || nav::handle(response)));
     nav::init(requests);
     remote::init();
+    media::init();
     preferences::apply_style();
     open_targets(targets);
     primary.listen(|targets| {

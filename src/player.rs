@@ -7,6 +7,8 @@ use libmpv2::Mpv;
 use rune::{NativeSurface, Pixels};
 
 use crate::app;
+use crate::cast::Session;
+use crate::fetch::Entry;
 use crate::video::Video;
 
 /// A caption track of the file loaded.
@@ -40,6 +42,8 @@ pub struct Player {
     skip_timer: Cell<Option<app::Timer>>,
     video: Video,
     mpv: &'static Mpv,
+    /// Where the video plays instead of here.
+    cast: RefCell<Option<Session>>,
 }
 
 impl Player {
@@ -77,6 +81,7 @@ impl Player {
             waiting: RefCell::new(None),
             video,
             mpv,
+            cast: RefCell::new(None),
         })
     }
 
@@ -106,8 +111,30 @@ impl Player {
         self.video.resize(width, height);
     }
 
+    /// Plays on another device from the next file on, or here again.
+    pub fn set_cast(&self, session: Option<Session>) {
+        let _ = self.mpv.command("stop", &[]);
+        self.video.settle();
+        if let Some(before) = self.cast.replace(session) {
+            before.end();
+        }
+    }
+
+    /// The device the video plays on: its session, its name and whether it is connected yet.
+    pub fn cast(&self) -> Option<(u64, String, bool)> {
+        self.cast
+            .borrow()
+            .as_ref()
+            .map(|cast| (cast.id, cast.name.clone(), cast.is_connected()))
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.cast.borrow().is_some()
+    }
+
     /// Stops drawing, before the app closes.
     pub fn shut_down(&self) {
+        self.set_cast(None);
         let _ = self.mpv.command("stop", &[]);
         self.video.shut_down();
     }
@@ -118,13 +145,24 @@ impl Player {
     }
 
     /// Replaces the current file and starts playback.
-    pub fn load(&self, id: &str, file: &str) {
-        *self.id.borrow_mut() = Some(id.to_string());
+    pub fn load(&self, entry: &Entry, file: &str) {
+        *self.id.borrow_mut() = Some(entry.id.clone());
         self.ended.set(false);
         self.video.settle();
         self.skips.borrow_mut().clear();
         self.cancel_skip();
         self.added_captions.borrow_mut().clear();
+        if let Some(cast) = &*self.cast.borrow() {
+            self.pending_captions.borrow_mut().clear();
+            let languages = self.preferred_languages.borrow();
+            let captions = self.captions.get().then_some(&**languages);
+            let speed = self.mpv.get_property("speed").unwrap_or(1.0);
+            if let Err(error) = cast.load(entry, std::path::Path::new(file), captions, speed) {
+                let id = cast.id;
+                app::invoke(move || crate::nav::cast_ended(id, &error));
+            }
+            return;
+        }
         *self.pending_captions.borrow_mut() =
             crate::cache::caption_files(std::path::Path::new(file));
         self.apply_captions();
@@ -146,6 +184,9 @@ impl Player {
         self.added_captions.borrow_mut().clear();
         self.skips.borrow_mut().clear();
         self.cancel_skip();
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.unload();
+        }
         let _ = self.mpv.command("stop", &[]);
         // mpv unloads the file after this returns, and nothing redraws while paused: keep drawing
         // until the last frame is gone.
@@ -153,36 +194,61 @@ impl Player {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        let _ = self.mpv.set_property("pause", paused);
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.set_paused(paused);
+        } else {
+            let _ = self.mpv.set_property("pause", paused);
+        }
         self.schedule_skip(self.position());
     }
 
     pub fn is_paused(&self) -> bool {
+        if let Some(cast) = &*self.cast.borrow() {
+            return cast.is_paused();
+        }
         self.mpv.get_property::<bool>("pause").unwrap_or(true)
     }
 
     /// Playback speed, 1.0 is the normal one.
     pub fn set_speed(&self, speed: f64) {
         let _ = self.mpv.set_property("speed", speed);
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.set_speed(speed);
+        }
         self.schedule_skip(self.position());
     }
 
     /// Volume from 0 to 100.
     pub fn set_volume(&self, volume: f64) {
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.set_volume(volume / 100.0);
+            return;
+        }
         let _ = self.mpv.set_property("volume", volume);
     }
 
     pub fn is_muted(&self) -> bool {
+        if let Some(cast) = &*self.cast.borrow() {
+            return cast.is_muted();
+        }
         self.mpv.get_property::<bool>("mute").unwrap_or(false)
     }
 
     pub fn set_muted(&self, muted: bool) {
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.set_muted(muted);
+            return;
+        }
         let _ = self.mpv.set_property("mute", muted);
     }
 
     /// Lets the file loaded have a caption file that turned up, it is added once mpv has
     /// loaded the file. Does nothing for a file that was added already.
     pub fn queue_caption(&self, track: String, path: std::path::PathBuf) {
+        // A Chromecast is given its tracks along with the video.
+        if self.is_casting() {
+            return;
+        }
         let known = self
             .added_captions
             .borrow()
@@ -251,6 +317,11 @@ impl Player {
     }
 
     fn apply_captions(&self) {
+        if let Some(cast) = &*self.cast.borrow() {
+            let languages = self.preferred_languages.borrow();
+            cast.choose_captions(self.captions.get().then_some(&**languages));
+            return;
+        }
         // Going through "no" makes mpv choose again, as the preferred languages may have changed.
         let _ = self.mpv.set_property("sid", "no");
         if self.captions.get() {
@@ -260,12 +331,19 @@ impl Player {
 
     /// Shows this track, or the next file starts with the automatic choice again.
     pub fn select_caption(&self, id: i64) {
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.select_caption(Some(id));
+            return;
+        }
         let _ = self.mpv.set_property("sid", id);
         self.video.settle();
     }
 
     /// The caption tracks of the file, and the id of the one shown.
     pub fn caption_tracks(&self) -> (Vec<CaptionTrack>, Option<i64>) {
+        if let Some(cast) = &*self.cast.borrow() {
+            return cast.captions();
+        }
         let count = self
             .mpv
             .get_property::<i64>("track-list/count")
@@ -304,6 +382,10 @@ impl Player {
 
     /// Moves one frame, which leaves the video paused.
     pub fn step_frame(&self, forward: bool) {
+        if self.is_casting() {
+            self.set_paused(true);
+            return;
+        }
         let _ = self.mpv.command(
             if forward {
                 "frame-step"
@@ -317,17 +399,27 @@ impl Player {
     }
 
     pub fn position(&self) -> f64 {
+        if let Some(cast) = &*self.cast.borrow() {
+            return cast.position();
+        }
         self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0)
     }
 
     pub fn duration(&self) -> f64 {
+        if let Some(cast) = &*self.cast.borrow() {
+            return cast.duration();
+        }
         self.mpv.get_property::<f64>("duration").unwrap_or(0.0)
     }
 
     pub fn seek_to(&self, seconds: f64) {
-        let _ = self
-            .mpv
-            .command("seek", &[&seconds.to_string(), "absolute"]);
+        if let Some(cast) = &*self.cast.borrow() {
+            cast.seek_to(seconds);
+        } else {
+            let _ = self
+                .mpv
+                .command("seek", &[&seconds.to_string(), "absolute"]);
+        }
         self.video.settle();
         // The position only catches up with a seek later, so go by where it is going.
         self.schedule_skip(seconds);
@@ -338,7 +430,11 @@ impl Player {
         skips.sort_by(|a, b| a.0.total_cmp(&b.0));
         *self.skips.borrow_mut() = skips;
         // Before the first position there is one, the start of the video counts as ahead.
-        let position = self.mpv.get_property::<f64>("time-pos").unwrap_or(-0.001);
+        let position = if self.is_casting() {
+            self.position()
+        } else {
+            self.mpv.get_property::<f64>("time-pos").unwrap_or(-0.001)
+        };
         self.schedule_skip(position);
     }
 
@@ -365,11 +461,11 @@ impl Player {
             return;
         };
 
-        let speed = self
-            .mpv
-            .get_property::<f64>("speed")
-            .unwrap_or(1.0)
-            .max(0.01);
+        let speed = match &*self.cast.borrow() {
+            Some(cast) => cast.speed(),
+            None => self.mpv.get_property::<f64>("speed").unwrap_or(1.0),
+        }
+        .max(0.01);
         let delay = std::time::Duration::from_secs_f64(((start - position) / speed).max(0.0));
         let this = self.this.clone();
         let timer = app::after(delay, move || {
@@ -395,10 +491,13 @@ impl Player {
 
     /// True once, when the current file has played to its end.
     pub fn take_ended(&self) -> bool {
-        let reached = self
-            .mpv
-            .get_property::<bool>("eof-reached")
-            .unwrap_or(false);
+        let reached = match &*self.cast.borrow() {
+            Some(cast) => cast.has_ended(),
+            None => self
+                .mpv
+                .get_property::<bool>("eof-reached")
+                .unwrap_or(false),
+        };
         if reached && !self.ended.get() {
             self.ended.set(true);
             true

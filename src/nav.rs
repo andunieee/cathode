@@ -13,6 +13,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::allowed;
 use crate::app;
 use crate::cache;
+use crate::cast;
 use crate::channels;
 use crate::clock;
 use crate::collections;
@@ -422,7 +423,14 @@ pub fn player_message(message: &str) {
 }
 
 /// The menus of the player, which keep its bar shown while one is open.
-pub const PLAYER_MENUS: [&str; 5] = ["volume", "captions", "chapters", "player-settings", "speed"];
+pub const PLAYER_MENUS: [&str; 6] = [
+    "volume",
+    "captions",
+    "chapters",
+    "player-settings",
+    "speed",
+    "cast",
+];
 
 /// Shows the bar under the video and the mouse pointer, and hides them again after a while without
 /// the mouse moving.
@@ -2181,13 +2189,79 @@ pub fn playing_size() -> u32 {
 
 /// Plays the video from another file, from where it was.
 fn swap_playback(entry: &Entry, path: &std::path::Path) {
-    let ui = ui::get();
-    let (position, paused) = (ui.player.position(), ui.player.is_paused());
+    let player = &ui::get().player;
+    play_file_from(entry, path, player.position(), player.is_paused());
+}
 
+fn play_file_from(entry: &Entry, path: &std::path::Path, position: f64, paused: bool) {
+    let ui = ui::get();
     apply_caption_mode(Some(&entry.id));
-    ui.player.load(&entry.id, &path.to_string_lossy());
+    ui.player.load(entry, &path.to_string_lossy());
     with(|state| state.pending_seek = Some((entry.id.clone(), position)));
     ui.player.set_paused(paused);
+    ui.paused.set(paused);
+}
+
+/// Plays on a Chromecast from here on.
+pub fn cast_to(device: &cast::Device) {
+    if locked_by_remote() {
+        return;
+    }
+    switch_output(Some(cast::Session::start(device)), None);
+}
+
+/// Plays on this computer again.
+pub fn stop_casting() {
+    if ui::get().player.is_casting() && !locked_by_remote() {
+        switch_output(None, None);
+    }
+}
+
+/// The Chromecast of a session is gone or can't go on: the video waits here, paused.
+pub fn cast_ended(id: u64, reason: &str) {
+    let Some((current, name, _)) = ui::get().player.cast() else {
+        return;
+    };
+    if current == id {
+        toast(&format!("Stopped casting to {name}: {reason}"));
+        switch_output(None, Some(true));
+    }
+}
+
+/// Shows the volume the Chromecast of a session is at.
+pub fn cast_volume(id: u64, volume: f64) {
+    let ui = ui::get();
+    if ui.player.cast().is_some_and(|(current, ..)| current == id) {
+        ui.volume.set(volume);
+        ui.muted.set(ui.player.is_muted());
+    }
+}
+
+/// Moves the video to a Chromecast, or back, from where it is.
+fn switch_output(session: Option<cast::Session>, paused: Option<bool>) {
+    let ui = ui::get();
+    let loaded = with(|state| state.playing.clone())
+        .filter(|entry| ui.player.id().as_deref() == Some(&entry.id));
+    let (position, _) = playback();
+    let paused = paused.unwrap_or_else(|| ui.player.is_paused());
+    ui.player.set_cast(session);
+    if !ui.player.is_casting() {
+        ui.volume
+            .set(state::get().volume.unwrap_or(1.0).clamp(0.0, 1.0));
+        ui.muted.set(ui.player.is_muted());
+    }
+    if let Some(entry) = loaded
+        && let Some(path) = local_path(&entry.id)
+    {
+        play_file_from(&entry, &path, position, paused);
+        if let Some(segments) = with(|state| state.segments.get(&entry.id).cloned())
+            && settings::get().skip_sponsors
+        {
+            ui.player.set_skips(segments);
+        }
+        request_captions();
+    }
+    refresh_captions();
 }
 
 /// Picks the size of the video in the player. If it is not on disk it is downloaded, which
@@ -2549,7 +2623,7 @@ fn start_playback(entry: &Entry, path: &std::path::Path) {
     let ui = ui::get();
     remember_position();
     apply_caption_mode(Some(&entry.id));
-    ui.player.load(&entry.id, &path.to_string_lossy());
+    ui.player.load(entry, &path.to_string_lossy());
     let paused = with(|state| state.start_paused.take()).as_deref() == Some(&entry.id);
     if paused {
         ui.player.set_paused(true);
@@ -2725,8 +2799,11 @@ pub fn set_speed(speed: f64) {
 
 /// `volume` goes from 0 to 1.
 pub fn set_volume(volume: f64) {
-    ui::get().player.set_volume(volume * 100.0);
-    remember_playback(|state| state.volume = Some(volume));
+    let player = &ui::get().player;
+    player.set_volume(volume * 100.0);
+    if !player.is_casting() {
+        remember_playback(|state| state.volume = Some(volume));
+    }
 }
 
 /// Writes the volume or the speed to the state, unless nothing changed.
@@ -3817,6 +3894,18 @@ fn queue_subtitle(id: &str, status: String, playing: Option<&str>) -> String {
     } else {
         status
     }
+}
+
+/// The videos of the queue that are on disk.
+pub fn queue_files() -> Vec<(Entry, PathBuf)> {
+    let queued: Vec<Entry> = with(|state| state.queue.iter().map(|i| i.entry.clone()).collect());
+    queued
+        .into_iter()
+        .filter_map(|entry| {
+            let path = local_path(&entry.id)?;
+            Some((entry, path))
+        })
+        .collect()
 }
 
 /// The video chosen to play, which may still be downloading, unlike the one loaded in the player.

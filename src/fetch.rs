@@ -2153,7 +2153,14 @@ async fn sponsor_segments(id: &str) -> Result<Vec<(f64, f64)>, String> {
     Ok(segments)
 }
 
-async fn thumbnail(id: &str, large: bool) -> Result<Thumbnail, String> {
+/// The address of the chosen thumbnail of a YouTube video.
+pub fn thumbnail_url(id: &str) -> Option<String> {
+    id.starts_with(YOUTUBE_PREFIX)
+        .then(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", bare_id(id)))
+}
+
+/// The thumbnail of a video as YouTube serves it, a JPEG.
+pub async fn thumbnail_file(id: &str) -> Result<Vec<u8>, String> {
     if id.starts_with(RUMBLE_PREFIX) {
         return Err("Rumble videos have no thumbnail here".to_string());
     }
@@ -2167,12 +2174,14 @@ async fn thumbnail(id: &str, large: bool) -> Result<Thumbnail, String> {
     } else {
         "mqdefault"
     };
-    let bytes = match thumbnail_jpeg(&format!("{base}/{file}.jpg")).await {
-        Ok(bytes) => bytes,
-        Err(_) if file != "mqdefault" => thumbnail_jpeg(&format!("{base}/mqdefault.jpg")).await?,
-        Err(error) => return Err(error),
-    };
+    match thumbnail_jpeg(&format!("{base}/{file}.jpg")).await {
+        Err(_) if file != "mqdefault" => thumbnail_jpeg(&format!("{base}/mqdefault.jpg")).await,
+        result => result,
+    }
+}
 
+async fn thumbnail(id: &str, large: bool) -> Result<Thumbnail, String> {
+    let bytes = thumbnail_file(id).await?;
     let mut image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     if !large {
         image = image.thumbnail(SMALL_THUMBNAIL.0, SMALL_THUMBNAIL.1);

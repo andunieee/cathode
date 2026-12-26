@@ -490,6 +490,7 @@ pub fn closing(_: &mut App, _: &mut Tx) -> CloseResponse {
 fn wind_down() {
     nav::save_session();
     ui::get().player.shut_down();
+    crate::media::unshare();
 }
 
 #[cfg(unix)]

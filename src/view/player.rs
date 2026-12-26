@@ -9,6 +9,7 @@ use rune_kit::{Checkbox, Kit, Slider, glyphs};
 use super::icons;
 use super::parts::*;
 use crate::app::App;
+use crate::cast;
 use crate::format;
 use crate::nav;
 use crate::settings::{self, QUALITIES};
@@ -65,14 +66,25 @@ pub fn player(k: &Kit, app: &App, layer: &mut Layer, size: (f32, f32), scale: f3
         })
         .child(video);
 
-    if ui.player_status.is_visible() {
+    let status = if ui.player_status.is_visible() {
+        Some(ui.player_status.text())
+    } else {
+        ui.player.cast().map(|(_, name, connected)| {
+            if connected {
+                format!("Playing on {name}")
+            } else {
+                format!("Connecting to {name}…")
+            }
+        })
+    };
+    if let Some(status) = status {
         player = player.child(
             row()
                 .pin(Some(12.0), Some(0.0), Some(12.0), Some(0.0))
                 .center()
                 .inert()
                 .child(
-                    text(ui.player_status.text())
+                    text(status)
                         .font(k.ty.ui_medium)
                         .color(Color::WHITE)
                         .wrap()
@@ -328,7 +340,9 @@ fn buttons(k: &Kit, app: &App, layer: &mut Layer, ui: &Ui, settings: &settings::
     if settings.show_chapters_button && !ui.chapters.borrow().is_empty() {
         line = line.child(chapters(k, app, layer, ui));
     }
-    line = line.child(player_settings(k, app, layer, ui, settings));
+    line = line
+        .child(cast_menu(k, app, layer, ui))
+        .child(player_settings(k, app, layer, ui, settings));
     if settings.show_theater_button && !ui.popout.get() {
         line = line.child(icon_button(
             k,
@@ -456,6 +470,40 @@ fn captions(k: &Kit, app: &App, layer: &mut Layer, ui: &Ui) -> El {
         "captions",
         trigger,
         options_list("captions-list", rows),
+    )
+}
+
+fn cast_menu(k: &Kit, app: &App, layer: &mut Layer, ui: &Ui) -> El {
+    let trigger = icon_button(k, &icons::CAST, "Play on a Chromecast", |app| {
+        cast::discover();
+        app.toggle("cast");
+    });
+    let current = ui.player.cast().map(|(_, name, _)| name);
+    let mut rows = vec![option(k, "This computer", current.is_none(), |app| {
+        app.close("cast");
+        nav::stop_casting();
+    })];
+    let devices = cast::devices();
+    if devices.is_empty() {
+        rows.push(muted(k, "Looking for Chromecasts…").px(8.0).py(5.0));
+    }
+    for device in devices {
+        let picked = current.as_deref() == Some(&device.name);
+        let name = device.name.clone();
+        rows.push(option(k, &name, picked, move |app| {
+            app.close("cast");
+            if !picked {
+                nav::cast_to(&device);
+            }
+        }));
+    }
+    popover(
+        k,
+        app,
+        layer,
+        "cast",
+        trigger,
+        options_list("cast-list", rows),
     )
 }
 

@@ -87,6 +87,12 @@ pub struct Settings {
     pub skip_channel_language: bool,
     /// Whether the app is light, dark or follows the system.
     pub style: Style,
+    /// Lets the DLNA players of the network play the videos on disk.
+    pub media_server: bool,
+    /// What tells the media server apart in the network, made when it is first turned on.
+    pub media_server_id: String,
+    /// Prefers downloading H.264 and AAC, which nearly every TV plays.
+    pub tv_formats: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +117,9 @@ impl Default for Settings {
             language: "en".to_string(),
             skip_channel_language: false,
             style: Style::System,
+            media_server: false,
+            media_server_id: String::new(),
+            tv_formats: false,
         }
     }
 }
@@ -218,19 +227,29 @@ pub fn download_args(height: Option<u32>) -> Vec<String> {
     let mut args = Vec::new();
 
     let height = height.unwrap_or(settings.max_height);
-    let format = if height == 0 {
-        "bv*+ba/b".to_string()
-    } else {
-        let h = height;
-        format!("bv*[height<={h}]+ba/b[height<={h}]/b")
-    };
-    args.extend(["-f".to_string(), format]);
+    args.extend([
+        "-f".to_string(),
+        download_format(height, settings.tv_formats),
+    ]);
 
     let rate = settings.limit_rate.trim();
     if !rate.is_empty() {
         args.extend(["--limit-rate".to_string(), rate.to_string()]);
     }
     args
+}
+
+fn download_format(height: u32, tv: bool) -> String {
+    let limit = match height {
+        0 => String::new(),
+        height => format!("[height<={height}]"),
+    };
+    let mut format = format!("bv*{limit}+ba/b{limit}/b");
+    if tv {
+        let h264 = format!("{limit}[vcodec^=avc1]");
+        format = format!("bv*{h264}+ba[acodec^=mp4a]/b{h264}/{format}");
+    }
+    format
 }
 
 /// The default language, if it is a code YouTube can be asked for: letters, digits and dashes.
@@ -293,6 +312,21 @@ pub fn language_args(own: Option<String>) -> Vec<String> {
 pub fn listing_language(own: Option<String>) -> Option<String> {
     own.or_else(language)
         .and_then(|language| youtube_language(&language))
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::download_format;
+
+    #[test]
+    fn tv_formats_fall_back_to_any() {
+        assert_eq!(download_format(0, false), "bv*+ba/b/b");
+        assert_eq!(
+            download_format(720, true),
+            "bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]/b[height<=720][vcodec^=avc1]\
+             /bv*[height<=720]+ba/b[height<=720]/b"
+        );
+    }
 }
 
 #[cfg(test)]

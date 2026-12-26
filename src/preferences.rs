@@ -3,6 +3,7 @@
 use crate::app;
 use crate::extension;
 use crate::fetch::Request;
+use crate::media;
 use crate::nav;
 use crate::settings::{self, BROWSERS, Style};
 use crate::ui;
@@ -11,6 +12,19 @@ pub fn save(change: impl FnOnce(&mut settings::Settings)) {
     if let Err(error) = settings::update(change) {
         nav::toast(&format!("Could not save the settings: {error}"));
     }
+}
+
+pub fn set_media_server(on: bool) {
+    if on {
+        if let Err(error) = media::share() {
+            nav::toast(&format!("Could not start the media server: {error}"));
+            media::unshare();
+            return;
+        }
+    } else {
+        media::unshare();
+    }
+    save(|s| s.media_server = on);
 }
 
 /// Makes the app light, dark or follow the system, as the settings say.

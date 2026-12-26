@@ -47,6 +47,12 @@ Cathode is a YouTube client for the desktop. Search for a video, hit play, and w
 
 <br clear="right">
 
+## Other screens
+- Play on a Chromecast from the cast button of the player: the queue, the seek bar, the volume and the phone remote keep working, and the video moves back to the computer where it was
+- A DLNA media server, off by default, for smart TVs, VLC, Kodi and other players in the same network to list and play the queue, the downloaded videos and the collections. Turn it on in Settings → Network
+- Not every TV plays every format: turn on "Download formats TVs can play" there to download H.264 from then on
+- With a firewall, let TCP port 17890 in for both, and UDP port 1900 for DLNA. To find Chromecasts, UDP port 5353
+
 ## Links from the browser
 - Cathode handles `cathode://play/?url=<YouTube link>` links, and opens a running window instead of a new one
 - `packaging/cathode.user.js` is a userscript (Tampermonkey, Violentmonkey) that sends the page you are on to Cathode with `Alt+C`

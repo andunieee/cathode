@@ -7,6 +7,7 @@ use super::icons;
 use super::parts::*;
 use crate::app::{self, App};
 use crate::controls;
+use crate::media;
 use crate::muted;
 use crate::nav;
 use crate::preferences::{self, save};
@@ -33,6 +34,7 @@ pub fn page(k: &Kit, app: &App, layer: &mut Layer) -> El {
             current.show_restricted_controls,
         ),
         ("remote", "Remote Control", &icons::PHONE, true),
+        ("network", "Network", &icons::CAST, true),
         ("social", "Social", &icons::PEOPLE, current.show_social),
         ("about", "About", &glyphs::INFO, true),
     ] {
@@ -62,6 +64,7 @@ pub fn page(k: &Kit, app: &App, layer: &mut Layer) -> El {
         "content" => content(k, app, &current),
         "parental" => parental(k, app),
         "remote" => remote_page(k),
+        "network" => network(k, &current),
         "social" => social_page(k, app),
         "about" => about(k),
         _ => general(k, app, layer, &current),
@@ -628,6 +631,40 @@ fn remote_page(k: &Kit) -> El {
             ],
         ))
         .child(group(k, "Paired phones", "", devices))
+}
+
+fn network(k: &Kit, current: &Settings) -> El {
+    let mut server = vec![switch(
+        k,
+        "Media server (DLNA)",
+        "Smart TVs, VLC, Kodi and other players can list and play the queue, the downloaded videos and the collections. Anyone in your network can, there is no password",
+        current.media_server,
+        preferences::set_media_server,
+    )];
+    if current.media_server
+        && let Some(port) = media::port()
+    {
+        server.push(setting(
+            k,
+            &crate::dlna::name(),
+            &format!("If players don't find it, let TCP port {port} and UDP port 1900 through the firewall"),
+            el(),
+        ));
+    }
+    col()
+        .child(group(k, "Media server", "", server))
+        .child(group(
+            k,
+            "Formats",
+            "",
+            vec![switch(
+                k,
+                "Download formats TVs can play",
+                "H.264 video with AAC sound, which YouTube has up to 1080p. Many TVs and Chromecasts can't play the others. Videos already downloaded stay as they are",
+                current.tv_formats,
+                |on| save(|s| s.tv_formats = on),
+            )],
+        ))
 }
 
 fn social_page(k: &Kit, app: &App) -> El {
