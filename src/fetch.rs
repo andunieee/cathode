@@ -2108,7 +2108,7 @@ async fn fetch_captions(
 
 /// The sponsor segments SponsorBlock knows for a video. Only the start of the hash of the id is
 /// sent, so that the service doesn't learn which video it is.
-async fn sponsor_segments(id: &str) -> Result<Vec<(f64, f64)>, String> {
+pub async fn sponsor_segments(id: &str) -> Result<Vec<(f64, f64)>, String> {
     use sha2::{Digest, Sha256};
 
     if id.starts_with(RUMBLE_PREFIX) {
@@ -2176,6 +2176,27 @@ pub async fn thumbnail_file(id: &str) -> Result<Vec<u8>, String> {
     };
     match thumbnail_jpeg(&format!("{base}/{file}.jpg")).await {
         Err(_) if file != "mqdefault" => thumbnail_jpeg(&format!("{base}/mqdefault.jpg")).await,
+        result => result,
+    }
+}
+
+/// The thumbnail of a video at a size for a big screen, a JPEG.
+pub async fn large_thumbnail_file(id: &str) -> Result<Vec<u8>, String> {
+    if !id.starts_with(YOUTUBE_PREFIX) {
+        return thumbnail_file(id).await;
+    }
+    let file = if crate::settings::get().middle_thumbnails {
+        "maxres2"
+    } else {
+        "maxresdefault"
+    };
+    match thumbnail_jpeg(&format!(
+        "https://i.ytimg.com/vi/{}/{file}.jpg",
+        bare_id(id)
+    ))
+    .await
+    {
+        Err(_) => thumbnail_file(id).await,
         result => result,
     }
 }
@@ -2312,16 +2333,36 @@ async fn thumbnail_jpeg(url: &str) -> Result<Vec<u8>, String> {
 /// How big the avatars are kept, they are shown at 40 pixels at most.
 const AVATAR_SIZE: u32 = 96;
 
-/// The picture of a YouTube channel, from the disk if it was fetched before.
+/// How big the avatars other devices ask for are kept.
+const LARGE_AVATAR_SIZE: u32 = 512;
+
 async fn avatar(id: &str) -> Result<Thumbnail, String> {
+    let bytes = avatar_file(id, AVATAR_SIZE, "").await?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|e| e.to_string())?
+        .into_rgba8();
+    Ok(Thumbnail {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
+}
+
+/// The picture of a YouTube channel at a size for a big screen.
+pub async fn large_avatar_file(id: &str) -> Result<Vec<u8>, String> {
+    avatar_file(id, LARGE_AVATAR_SIZE, "_large").await
+}
+
+/// The picture of a YouTube channel, from the disk if it was fetched before.
+async fn avatar_file(id: &str, size: u32, suffix: &str) -> Result<Vec<u8>, String> {
     if id.starts_with(RUMBLE_PREFIX) {
         return Err("Rumble channels have no avatar here".to_string());
     }
     let file = cache_dir()
         .join("avatars")
-        .join(format!("{}.jpg", bare_id(id)));
-    let bytes = match std::fs::read(&file) {
-        Ok(bytes) => bytes,
+        .join(format!("{}{suffix}.jpg", bare_id(id)));
+    match std::fs::read(&file) {
+        Ok(bytes) => Ok(bytes),
         Err(_) => {
             let url = channel_about(id)
                 .await?
@@ -2329,7 +2370,7 @@ async fn avatar(id: &str) -> Result<Thumbnail, String> {
                 .ok_or("The channel has no avatar")?;
             // The address ends with the size asked for, 0 being the original.
             let url = match url.rsplit_once("=s0") {
-                Some((base, _)) => format!("{base}=s{AVATAR_SIZE}-c"),
+                Some((base, _)) => format!("{base}=s{size}-c"),
                 None => url.to_string(),
             };
             let bytes = reqwest::get(url)
@@ -2344,25 +2385,16 @@ async fn avatar(id: &str) -> Result<Thumbnail, String> {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(&file, &bytes);
-            bytes
+            Ok(bytes)
         }
-    };
-
-    let image = image::load_from_memory(&bytes)
-        .map_err(|e| e.to_string())?
-        .into_rgba8();
-    Ok(Thumbnail {
-        width: image.width(),
-        height: image.height(),
-        rgba: image.into_raw(),
-    })
+    }
 }
 
 /// How long what a channel says about itself is kept before being looked up again.
 const ABOUT_DAYS: u64 = 7;
 
 /// What the channel says about itself, from the disk if it was looked up lately.
-async fn channel_about(id: &str) -> Result<ChannelAbout, String> {
+pub async fn channel_about(id: &str) -> Result<ChannelAbout, String> {
     if id.starts_with(RUMBLE_PREFIX) {
         return Err("Rumble channels are not looked up here".to_string());
     }

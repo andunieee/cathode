@@ -36,9 +36,15 @@ struct CastFile {
     path: PathBuf,
 }
 
-struct Server {
-    port: u16,
+pub struct Server {
+    pub port: u16,
     stop: Arc<Notify>,
+}
+
+impl Server {
+    pub fn stop(self) {
+        self.stop.notify_one();
+    }
 }
 
 static SHARING: AtomicBool = AtomicBool::new(false);
@@ -102,7 +108,7 @@ fn stop_if_unused() {
         return;
     }
     if let Some(server) = SERVER.take() {
-        server.stop.notify_one();
+        server.stop();
     }
 }
 
@@ -110,8 +116,22 @@ fn ensure() -> Result<u16, String> {
     if let Some(port) = port() {
         return Ok(port);
     }
+    let server = serve(PORT, router(), |_| std::future::pending())?;
+    let port = server.port;
+    crate::log::info!("the media server is on port {port}");
+    SERVER.set(Some(server));
+    Ok(port)
+}
+
+/// Serves on this port, or any other if it is taken, for the devices in the network only.
+/// `along` runs next to it, given the port.
+pub fn serve<F: Future<Output = ()>>(
+    port: u16,
+    router: Router,
+    along: impl FnOnce(u16) -> F + Send + 'static,
+) -> Result<Server, String> {
     let any = Ipv4Addr::UNSPECIFIED;
-    let listener = std::net::TcpListener::bind((any, PORT))
+    let listener = std::net::TcpListener::bind((any, port))
         .or_else(|_| std::net::TcpListener::bind((any, 0)))
         .map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -128,21 +148,21 @@ fn ensure() -> Result<u16, String> {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
                 Err(error) => {
-                    crate::log::warning!("The media server did not start: {error}");
+                    crate::log::warning!("Cannot serve on port {port}: {error}");
                     return;
                 }
             };
-            let service = router().into_make_service_with_connect_info::<SocketAddr>();
+            let router = router.layer(middleware::from_fn(only_local));
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
             tokio::select! {
                 _ = axum::serve(listener, service) => {}
                 _ = stopped.notified() => {}
+                _ = async { along(port).await; std::future::pending::<()>().await } => {}
             }
         });
         runtime.shutdown_background();
     });
-    crate::log::info!("the media server is on port {port}");
-    SERVER.set(Some(Server { port, stop }));
-    Ok(port)
+    Ok(Server { port, stop })
 }
 
 /// The address of this computer in the network of `other`.
@@ -196,7 +216,6 @@ fn router() -> Router {
     Router::new()
         .route("/cast/{token}/{file}", get(cast))
         .merge(shared)
-        .layer(middleware::from_fn(only_local))
 }
 
 async fn only_sharing(request: Request, next: Next) -> Response {
@@ -207,20 +226,26 @@ async fn only_sharing(request: Request, next: Next) -> Response {
     }
 }
 
-fn is_local(address: IpAddr) -> bool {
+pub fn is_local(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
         IpAddr::V6(_) => false,
     }
 }
 
-/// Players use the address they were given. A name means a web page is behind the request.
+/// Players use the address they were given, or the name of this computer in the network. A name of
+/// the internet means a web page is behind the request.
 fn names_address(headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST) else {
         return true;
     };
-    host.to_str()
-        .is_ok_and(|host| host.parse::<SocketAddr>().is_ok() || host.parse::<IpAddr>().is_ok())
+    host.to_str().is_ok_and(|host| {
+        let name = host.split(':').next().unwrap_or_default();
+        host.parse::<SocketAddr>().is_ok()
+            || host.parse::<IpAddr>().is_ok()
+            || !name.contains('.')
+            || name.ends_with(".local")
+    })
 }
 
 async fn only_local(
@@ -235,7 +260,7 @@ async fn only_local(
     }
 }
 
-async fn file(path: &Path, mime: &'static str, request: Request) -> Response {
+pub async fn file(path: &Path, mime: &'static str, request: Request) -> Response {
     let served = tower_http::services::ServeFile::new(path)
         .try_call(request)
         .await;
@@ -273,7 +298,7 @@ fn download(entry: Entry) -> bool {
 }
 
 /// Waits for the download of a video. The player may not, the download goes on without it.
-async fn downloaded(entry: Entry) -> Option<PathBuf> {
+pub async fn downloaded(entry: Entry) -> Option<PathBuf> {
     let id = entry.id.clone();
     if !on_main(move || download(entry)).await? {
         return None;
@@ -293,20 +318,7 @@ async fn video(Segments((folder, name)): Segments<(String, String)>, request: Re
     let Some(item) = find(&folder, &name).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut response = match item.path {
-        Some(path) => file(&path, mime(&path), request).await,
-        // Only asking about a video doesn't download it.
-        None if request.method() == Method::HEAD => {
-            [(header::CONTENT_TYPE, "video/mp4")].into_response()
-        }
-        None => match downloaded(item.entry).await {
-            Some(path) => file(&path, mime(&path), request).await,
-            None => {
-                let retry = [(header::RETRY_AFTER, "10")];
-                return (StatusCode::SERVICE_UNAVAILABLE, retry).into_response();
-            }
-        },
-    };
+    let mut response = stream(item, request).await;
     let headers = response.headers_mut();
     headers.insert(
         "contentfeatures.dlna.org",
@@ -317,6 +329,24 @@ async fn video(Segments((folder, name)): Segments<(String, String)>, request: Re
         HeaderValue::from_static("Streaming"),
     );
     response
+}
+
+/// Sends a video, once it is downloaded if it isn't yet.
+pub async fn stream(item: Item, request: Request) -> Response {
+    match item.path {
+        Some(path) => file(&path, mime(&path), request).await,
+        // Only asking about a video doesn't download it.
+        None if request.method() == Method::HEAD => {
+            [(header::CONTENT_TYPE, "video/mp4")].into_response()
+        }
+        None => match downloaded(item.entry).await {
+            Some(path) => file(&path, mime(&path), request).await,
+            None => {
+                let retry = [(header::RETRY_AFTER, "10")];
+                (StatusCode::SERVICE_UNAVAILABLE, retry).into_response()
+            }
+        },
+    }
 }
 
 async fn caption_file(video: &Path, name: &str, request: Request) -> Response {
@@ -395,6 +425,7 @@ mod tests {
             names_address(&headers)
         };
         assert!(named("192.168.1.3:17890") && named("192.168.1.3"));
+        assert!(named("desk:8096") && named("desk.local"));
         assert!(!named("example.com") && !named("example.com:17890"));
         assert!(names_address(&HeaderMap::new()));
     }

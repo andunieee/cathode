@@ -91,6 +91,10 @@ pub struct Settings {
     pub media_server: bool,
     /// What tells the media server apart in the network, made when it is first turned on.
     pub media_server_id: String,
+    /// Lets the Jellyfin apps of the network play the videos.
+    pub jellyfin_server: bool,
+    /// What the Jellyfin apps that logged in show, made when the server is first turned on.
+    pub jellyfin_token: String,
     /// Prefers downloading H.264 and AAC, which nearly every TV plays.
     pub tv_formats: bool,
 }
@@ -119,6 +123,8 @@ impl Default for Settings {
             style: Style::System,
             media_server: false,
             media_server_id: String::new(),
+            jellyfin_server: false,
+            jellyfin_token: String::new(),
             tv_formats: false,
         }
     }

@@ -3,6 +3,7 @@
 use crate::app;
 use crate::extension;
 use crate::fetch::Request;
+use crate::jellyfin;
 use crate::media;
 use crate::nav;
 use crate::settings::{self, BROWSERS, Style};
@@ -25,6 +26,18 @@ pub fn set_media_server(on: bool) {
         media::unshare();
     }
     save(|s| s.media_server = on);
+}
+
+pub fn set_jellyfin_server(on: bool) {
+    if on {
+        if let Err(error) = jellyfin::start() {
+            nav::toast(&format!("Could not start the Jellyfin server: {error}"));
+            return;
+        }
+    } else {
+        jellyfin::stop();
+    }
+    save(|s| s.jellyfin_server = on);
 }
 
 /// Makes the app light, dark or follow the system, as the settings say.

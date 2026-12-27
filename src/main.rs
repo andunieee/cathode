@@ -1,5 +1,6 @@
 // No console window behind the GUI on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 mod allowed;
 mod app;
@@ -20,6 +21,7 @@ mod filter;
 mod format;
 mod history;
 mod instance;
+mod jellyfin;
 mod library;
 mod log;
 mod media;
@@ -55,6 +57,7 @@ fn start(primary: instance::Primary, targets: &[String]) {
     nav::init(requests);
     remote::init();
     media::init();
+    jellyfin::init();
     preferences::apply_style();
     open_targets(targets);
     primary.listen(|targets| {

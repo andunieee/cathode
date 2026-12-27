@@ -2536,18 +2536,18 @@ pub fn save_session() {
     remember_position();
     let (queue, playing, positions) = with(|state| {
         let queue: Vec<Entry> = state.queue.iter().map(|item| item.entry.clone()).collect();
-        // The video playing may not be in the queue: one opened from a link or a file is not.
-        let playing_id = state.playing.as_ref().map(|entry| entry.id.as_str());
-        let positions = state
-            .positions
-            .iter()
-            .filter(|(id, _)| {
-                playing_id == Some(id.as_str()) || queue.iter().any(|entry| &entry.id == *id)
-            })
-            .map(|(id, position)| (id.clone(), *position))
-            .collect();
-        (queue, state.playing.clone(), positions)
+        (queue, state.playing.clone(), state.positions.clone())
     });
+    // The video playing may not be in the queue: one opened from a link or a file is not. Nor are
+    // the ones other devices play.
+    let positions = positions
+        .into_iter()
+        .filter(|(id, _)| {
+            playing.as_ref().is_some_and(|entry| entry.id == *id)
+                || queue.iter().any(|entry| entry.id == *id)
+                || local_path(id).is_some()
+        })
+        .collect();
     let restricted = profile::restricted();
     let result = state::update(|state| {
         *state.session_mut(restricted) = state::Session {
@@ -3903,6 +3903,61 @@ fn queue_subtitle(id: &str, status: String, playing: Option<&str>) -> String {
 /// The videos of the queue that are on disk.
 pub fn queue_entries() -> Vec<Entry> {
     with(|state| state.queue.iter().map(|i| i.entry.clone()).collect())
+}
+
+/// Where a video was left, in seconds.
+pub fn position_of(id: &str) -> f64 {
+    with(|state| state.positions.get(id).copied().unwrap_or(0.0))
+}
+
+/// The description and the chapters of a video, if they were looked up.
+pub fn details_of(id: &str) -> Option<(String, Vec<crate::fetch::Chapter>)> {
+    with(|state| {
+        let info = state.infos.get(&format!("v:{id}"))?;
+        Some((info.description.clone(), info.chapters.clone()))
+    })
+}
+
+/// Notes how far a video was played by another device, `stopped` once it is done with it.
+pub fn played_elsewhere(entry: &Entry, position: f64, stopped: bool) {
+    let through = entry
+        .duration
+        .is_some_and(|duration| duration > 0.0 && position >= duration * WATCHED_FRACTION);
+    // The player here knows better where its own video is.
+    let here = playing_id().as_deref() == Some(&entry.id);
+    if !here {
+        with(|state| {
+            if through {
+                state.positions.remove(&entry.id);
+            } else if position > 0.0 {
+                state.positions.insert(entry.id.clone(), position);
+            }
+        });
+    }
+    if position > WATCHED_SECONDS && !history::is_watched(&entry.id) {
+        record_watched(entry);
+    }
+    if stopped {
+        if through && !here {
+            drop_watched(&entry.id);
+        }
+        save_session();
+        refresh_queue();
+    }
+}
+
+/// Puts a video in the history or takes it out, for another device.
+pub fn set_watched(entry: &Entry, watched: bool) {
+    with(|state| state.positions.remove(&entry.id));
+    if watched {
+        if !history::is_watched(&entry.id) {
+            record_watched(entry);
+        }
+    } else if let Err(error) = history::remove(&entry.id) {
+        crate::log::warning!("Cannot write the history: {error}");
+    }
+    save_session();
+    refresh_queue();
 }
 
 /// The video chosen to play, which may still be downloading, unlike the one loaded in the player.

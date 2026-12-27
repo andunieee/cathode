@@ -1,4 +1,4 @@
-//! What the players in the network can list and search, see `dlna`: the queue, the videos on disk,
+//! What the players in the network can list and search, see `dlna` and `jellyfin`: the queue, the videos on disk,
 //! the collections and the channels subscribed to. The videos that are not on disk are downloaded
 //! when they are played, see `media`.
 
@@ -15,10 +15,11 @@ use crate::media::{hex, on_main};
 use crate::{allowed, cache, channels, collections, muted, nav, profile, subscriptions};
 
 pub const ROOT: &str = "0";
-const QUEUE: &str = "queue";
+pub const QUEUE: &str = "queue";
 const DOWNLOADED: &str = "downloaded";
-const SUBSCRIPTIONS: &str = "subscriptions";
-const LATEST: &str = "latest";
+pub const SUBSCRIPTIONS: &str = "subscriptions";
+pub const LATEST: &str = "latest";
+const CHANNEL_PREFIX: &str = "channel-";
 /// Holds what the searches of YouTube found. It is not listed anywhere.
 const FOUND: &str = "found";
 
@@ -95,12 +96,16 @@ thread_local! {
 }
 
 /// A short name for `text`, always the same one.
-fn key_of(text: &str) -> String {
+pub fn key_of(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes())[..10])
 }
 
 fn channel_folder(id: &str) -> String {
-    format!("channel-{}", key_of(id))
+    format!("{CHANNEL_PREFIX}{}", key_of(id))
+}
+
+pub fn is_channel(folder: &str) -> bool {
+    folder.starts_with(CHANNEL_PREFIX)
 }
 
 fn collection_folder(name: &str) -> String {
@@ -267,7 +272,7 @@ fn open(id: &str) -> Option<Listing> {
             "Found",
             marked_items(FOUND, found_entries(), &files()),
         ),
-        _ if id.starts_with("channel-") => {
+        _ if is_channel(id) => {
             let (channel, name) = nav::kept_up_channels()
                 .into_iter()
                 .find(|(channel, _)| channel_folder(channel) == id)?;
@@ -297,6 +302,57 @@ pub async fn find(folder: &str, key: &str) -> Option<Item> {
         .find(|item| item.key == key)
 }
 
+/// The id of the folder whose `key_of` starts like this.
+pub async fn folder_of(start: &str) -> Option<String> {
+    let start = start.to_string();
+    on_main(move || {
+        [ROOT, QUEUE, DOWNLOADED, SUBSCRIPTIONS, LATEST, FOUND]
+            .map(String::from)
+            .into_iter()
+            .chain(shared_collections().iter().map(|n| collection_folder(n)))
+            .chain(
+                nav::kept_up_channels()
+                    .iter()
+                    .map(|(id, _)| channel_folder(id)),
+            )
+            .find(|id| key_of(id).starts_with(&start))
+    })
+    .await?
+}
+
+/// The channel a folder is of.
+pub async fn channel_of(folder: &str) -> Option<String> {
+    let folder = folder.to_string();
+    on_main(move || {
+        nav::kept_up_channels()
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| channel_folder(id) == folder)
+    })
+    .await?
+}
+
+/// The newest videos of the subscriptions, each in the folder of its channel.
+pub async fn feed() -> Option<Vec<Item>> {
+    on_main(|| {
+        let files = files();
+        let mut items: Vec<Item> = nav::kept_up_channels()
+            .iter()
+            .flat_map(|(id, _)| {
+                let newest = if profile::restricted() {
+                    channels::newest(id)
+                } else {
+                    subscriptions::latest(id)
+                };
+                marked_items(&channel_folder(id), listed(newest), &files)
+            })
+            .collect();
+        items.sort_by_key(|item| std::cmp::Reverse(item.entry.published));
+        items
+    })
+    .await
+}
+
 /// What changes most: the queue, the downloads and the latest videos.
 pub async fn recent() -> Option<Vec<Listing>> {
     on_main(|| {
@@ -315,8 +371,8 @@ fn matches(words: &[String], entry: &Entry) -> bool {
     words.iter().all(|word| text.contains(word.as_str()))
 }
 
-/// Searches a folder and those inside it, and YouTube too from the root.
-pub async fn search(folder: &str, query: &str) -> Option<Option<Vec<Item>>> {
+/// Searches a folder and those inside it, and YouTube too from the root if asked for.
+pub async fn search(folder: &str, query: &str, youtube: bool) -> Option<Option<Vec<Item>>> {
     let words: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -367,7 +423,7 @@ pub async fn search(folder: &str, query: &str) -> Option<Option<Vec<Item>>> {
         })
         .await
         .ok()?;
-        let found = if folder == ROOT {
+        let found = if youtube && folder == ROOT {
             search_youtube(query).await
         } else {
             Vec::new()

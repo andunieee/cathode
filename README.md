@@ -52,8 +52,9 @@ Cathode is a YouTube client for the desktop. Search for a video, hit play, and w
 - A DLNA media server, off by default, for smart TVs, VLC, Kodi and other players in the same network to list and play the queue, the downloaded videos, the subscriptions and the collections. Turn it on in Settings → Network
 - Videos marked `<cached>` there play right away. Playing another one downloads it first: if the player gives up waiting, try again later
 - Players that can search a media server also find videos on YouTube
+- A Jellyfin server, off by default and also in Settings → Network, for native Jellyfin apps like those for Android TV, iOS and Apple TV: channels appear as shows, search finds videos on YouTube, and what is watched there and where it was left is remembered here. Any name and password log in. Apps that load the web page of the server, like the one for Android phones, need the `jellyfin-web` package installed on the computer
 - Not every TV plays every format: turn on "Download formats TVs can play" there to download H.264 from then on
-- With a firewall, let TCP port 17890 in for both, and UDP port 1900 for DLNA. To find Chromecasts, UDP port 5353
+- With a firewall, let TCP port 17890 in for Chromecasts and DLNA, UDP port 1900 for DLNA, and TCP port 8096 and UDP port 7359 for Jellyfin. To find Chromecasts, UDP port 5353
 
 ## Links from the browser
 - Cathode handles `cathode://play/?url=<YouTube link>` links, and opens a running window instead of a new one

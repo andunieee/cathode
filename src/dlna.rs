@@ -68,7 +68,7 @@ pub fn stop() {
 }
 
 /// What tells this server apart, made the first time it is needed.
-fn uuid() -> Result<&'static str, String> {
+pub fn uuid() -> Result<&'static str, String> {
     static UUID: OnceLock<String> = OnceLock::new();
     if let Some(uuid) = UUID.get() {
         return Ok(uuid);
@@ -663,7 +663,7 @@ async fn search(body: &str, base: &str) -> Result<Vec<(&'static str, String)>, F
     let folder = element(body, "ContainerID").ok_or((402, "Invalid Args"))?;
     let criteria = element(body, "SearchCriteria").ok_or((402, "Invalid Args"))?;
     let items = match query(&criteria) {
-        Some(query) => catalog::search(&folder, &query)
+        Some(query) => catalog::search(&folder, &query, true)
             .await
             .ok_or((501, "Action Failed"))?
             .ok_or((710, "No such container"))?,

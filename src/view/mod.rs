@@ -491,6 +491,7 @@ fn wind_down() {
     nav::save_session();
     ui::get().player.shut_down();
     crate::media::unshare();
+    crate::jellyfin::stop();
 }
 
 #[cfg(unix)]

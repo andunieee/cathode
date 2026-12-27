@@ -651,8 +651,26 @@ fn network(k: &Kit, current: &Settings) -> El {
             el(),
         ));
     }
+    let mut jellyfin = vec![switch(
+        k,
+        "Jellyfin server",
+        "Jellyfin apps, like those for Android TV and iOS, show the same videos with pictures, channels as shows, and where each video was left. Any name and password log in, so anyone in your network can",
+        current.jellyfin_server,
+        preferences::set_jellyfin_server,
+    )];
+    if current.jellyfin_server
+        && let (Some(address), Some(port)) = (crate::jellyfin::address(), crate::jellyfin::port())
+    {
+        jellyfin.push(setting(
+            k,
+            &address,
+            &format!("If apps don't find it, type in this address, and let TCP port {port} and UDP port 7359 through the firewall. The Android phone app also needs the jellyfin-web package installed on this computer"),
+            el(),
+        ));
+    }
     col()
         .child(group(k, "Media server", "", server))
+        .child(group(k, "Jellyfin", "", jellyfin))
         .child(group(
             k,
             "Formats",
