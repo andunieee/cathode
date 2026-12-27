@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hypereffect::{LineBuffer, Metadata, Outbox, RendererMessage};
-use iroh::endpoint::{Incoming, RecvStream, presets};
+use iroh::endpoint::{Accepting, IncomingAddr, RecvStream, presets};
 use iroh::{Endpoint, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -655,15 +655,30 @@ async fn serve(secret: SecretKey, shared: Arc<Shared>) {
         }
     };
     crate::log::info!("the remote is listening as {}", endpoint.id());
+    let mut strays = HashSet::new();
     loop {
         tokio::select! {
             _ = shared.stop.notified() => break,
             incoming = endpoint.accept() => match incoming {
                 Some(incoming) => {
+                    let source = match incoming.remote_addr() {
+                        IncomingAddr::Ip(address) => address.ip().to_string(),
+                        IncomingAddr::Relay { endpoint_id, .. } => endpoint_id.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    let accepting = match incoming.accept() {
+                        Ok(accepting) => accepting,
+                        Err(error) => {
+                            if strays.insert(source.clone()) {
+                                crate::log::info!("ignoring stray packets from {source}: {error}");
+                            }
+                            continue;
+                        }
+                    };
                     let shared = shared.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = session(incoming, shared).await {
-                            crate::log::info!("remote session: {error}");
+                        if let Err(error) = session(accepting, shared).await {
+                            crate::log::info!("remote session from {source}: {error}");
                         }
                     });
                 }
@@ -731,12 +746,8 @@ async fn hello(
     }
 }
 
-async fn session(incoming: Incoming, shared: Arc<Shared>) -> Result<(), String> {
-    let connection = incoming
-        .accept()
-        .map_err(|e| e.to_string())?
-        .await
-        .map_err(|e| e.to_string())?;
+async fn session(accepting: Accepting, shared: Arc<Shared>) -> Result<(), String> {
+    let connection = accepting.await.map_err(|e| e.to_string())?;
     let key = connection.remote_id().to_string();
     let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| e.to_string())?;
     let mut input = LineBuffer::new();
