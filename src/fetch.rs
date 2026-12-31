@@ -168,6 +168,31 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The video a YouTube or Rumble link points to, with only its id and address known.
+    pub fn of_link(link: &str) -> Option<Self> {
+        let (id, url) = match video_id_of_link(link) {
+            Some(id) => (
+                youtube_id(&id),
+                format!("https://www.youtube.com/watch?v={id}"),
+            ),
+            None => {
+                let (id, url) = rumble_video_of_link(link)?;
+                (rumble_id(&id), url)
+            }
+        };
+        Some(Self {
+            id,
+            url,
+            title: String::new(),
+            channel: String::new(),
+            channel_id: String::new(),
+            channels: Vec::new(),
+            duration: None,
+            views: None,
+            published: None,
+        })
+    }
+
     /// Whether the video is a YouTube Short, which its address tells.
     pub fn is_short(&self) -> bool {
         self.url.contains("/shorts/")

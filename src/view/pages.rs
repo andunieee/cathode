@@ -1,7 +1,7 @@
 //! The pages in the middle of the window.
 
 use rune::{Cursor, El, col, el, icon, row};
-use rune_kit::{ButtonVariant, Checkbox, Kit, Menu, MenuItem, SegmentedControl, glyphs};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Menu, MenuItem, SegmentedControl, glyphs};
 
 use super::icons;
 use super::parts::*;
@@ -9,6 +9,7 @@ use crate::app::{self, App};
 use crate::collections;
 use crate::controls;
 use crate::fetch::Entry;
+use crate::flipflop;
 use crate::format;
 use crate::library;
 use crate::nav;
@@ -481,6 +482,9 @@ fn video(k: &Kit, app: &App, layer: &mut Layer, ui: &Ui) -> El {
     if ui.library.save.get() {
         buttons = buttons.child(save_button(k, app, layer, ui));
     }
+    if crate::settings::get().flipflop && !profile::restricted() && !page.link.is_empty() {
+        buttons = buttons.child(share_button(k, app, layer));
+    }
     if ui.allow_video.is_visible() {
         buttons = buttons.child(button(k, &ui.allow_video.text(), |_| nav::toggle_allowed()));
     }
@@ -528,6 +532,45 @@ fn video(k: &Kit, app: &App, layer: &mut Layer, ui: &Ui) -> El {
         "scroll-video",
         content.child(label(k, &page.description).selectable(true).wrap().w_full()),
     )
+}
+
+/// Sends the link of the video on screen to a flipflop peer or group.
+fn share_button(k: &Kit, app: &App, layer: &mut Layer) -> El {
+    let targets = flipflop::targets();
+    let trigger = Button::new("Share via flipflop")
+        .variant(ButtonVariant::Neutral)
+        .disabled(targets.is_none())
+        .help(if targets.is_some() {
+            "Send the link to a peer or a group"
+        } else {
+            "flipflop is not running"
+        })
+        .on_press(|app: &mut App| app.toggle("share-menu"))
+        .build(k);
+    let Some(targets) = targets else {
+        return trigger;
+    };
+    let mut menu = Menu::new("share-menu")
+        .trigger(trigger.cursor(Cursor::Pointer))
+        .open(app.is_open("share-menu"))
+        .on_close(|app: &mut App| app.close("share-menu"));
+    if targets.is_empty() {
+        menu = menu.group_label("No paired peers or groups");
+    }
+    for target in targets {
+        let icon = if target.peer {
+            &icons::PHONE
+        } else {
+            &icons::PEOPLE
+        };
+        menu = menu.item(MenuItem::new(target.name.clone()).icon(icon).on_select(
+            move |app: &mut App| {
+                app.open = None;
+                nav::share_current(&target);
+            },
+        ));
+    }
+    menu.build(k, layer)
 }
 
 /// Saves the video on screen. The arrow picks the collection.

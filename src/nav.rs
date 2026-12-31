@@ -212,6 +212,8 @@ struct State {
     /// Videos whose details were asked for, because the cache doesn't know them or to learn
     /// their original title.
     info_lookups: HashSet<String>,
+    /// Videos somebody sent, and who, waiting for their details to be queued.
+    received: Vec<(Entry, String)>,
 
     /// Small thumbnails for lists, and large ones for video pages.
     thumbnails: [HashMap<String, Pixels>; 2],
@@ -315,6 +317,7 @@ thread_local! {
         credited_lookups: HashSet::new(),
         pending_credits: Vec::new(),
         info_lookups: HashSet::new(),
+        received: Vec::new(),
         thumbnails: [HashMap::new(), HashMap::new()],
         thumbnails_requested: HashSet::new(),
         avatars: HashMap::new(),
@@ -1659,31 +1662,9 @@ pub fn search_typed() {
 
 pub fn search(query: &str, sort: SearchSort, filter: SearchFilter) {
     let query = query.trim();
-    if let Some(id) = crate::fetch::video_id_of_link(query) {
+    if let Some(entry) = Entry::of_link(query) {
         // The details fill in the rest once they arrive.
-        navigate(Page::Video(Entry {
-            id: crate::fetch::youtube_id(&id),
-            url: format!("https://www.youtube.com/watch?v={id}"),
-            title: String::new(),
-            channel: String::new(),
-            channel_id: String::new(),
-            channels: Vec::new(),
-            duration: None,
-            views: None,
-            published: None,
-        }));
-    } else if let Some((id, url)) = crate::fetch::rumble_video_of_link(query) {
-        navigate(Page::Video(Entry {
-            id: crate::fetch::rumble_id(&id),
-            url,
-            title: String::new(),
-            channel: String::new(),
-            channel_id: String::new(),
-            channels: Vec::new(),
-            duration: None,
-            views: None,
-            published: None,
-        }));
+        navigate(Page::Video(entry));
     } else if let Some(path) = crate::fetch::rumble_channel_of_link(query) {
         let name = path.split_once('/').map_or(path.as_str(), |(_, name)| name);
         open_channel(&crate::fetch::rumble_id(&path), name);
@@ -3587,6 +3568,81 @@ pub fn remote_queue_add(entry: Entry) {
     }
 }
 
+/// Queues a video somebody sent, once it is known whether the restricted mode allows its channel.
+pub fn queue_received(entry: Entry, sender: &str) {
+    if profile::ultra_strict() || video_allowed(&entry) {
+        place_received(entry, sender);
+        return;
+    }
+    let key = Page::Video(entry.clone()).key();
+    let info = with(|state| state.infos.get(&key).cloned());
+    if let Some(info) = info {
+        place_received(with_details(entry, &info), sender);
+        return;
+    }
+    let url = entry.url.clone();
+    with(|state| state.received.push((entry, sender.to_string())));
+    send(Request::Info { key, url });
+}
+
+fn with_details(entry: Entry, info: &VideoInfo) -> Entry {
+    Entry {
+        id: entry.id,
+        url: entry.url,
+        ..info.entry.clone()
+    }
+}
+
+/// Queues the received videos that were waiting for these details.
+fn received_details(key: &str, info: Option<&VideoInfo>) {
+    let waiting: Vec<_> = with(|state| {
+        state
+            .received
+            .extract_if(.., |(entry, _)| Page::Video(entry.clone()).key() == key)
+            .collect()
+    });
+    for (entry, sender) in waiting {
+        let entry = match info {
+            Some(info) => with_details(entry, info),
+            None => entry,
+        };
+        place_received(entry, &sender);
+    }
+}
+
+/// Puts a received video in the queue, or in the one of the normal mode if this mode can't have it.
+fn place_received(entry: Entry, sender: &str) {
+    if !profile::ultra_strict() && video_allowed(&entry) {
+        let url = entry.url.clone();
+        toast(&if enqueue(entry) {
+            format!("Added to the queue, from {sender}: {url}")
+        } else {
+            format!("{sender} sent a video already in the queue: {url}")
+        });
+        return;
+    }
+
+    crate::log::info!("adding {} to the queue of the normal mode", entry.id);
+    let result = state::update(|state| {
+        let queue = &mut state.session_mut(false).queue;
+        if queue.iter().all(|queued| queued.id != entry.id) {
+            queue.push(entry);
+        }
+    });
+    if let Err(error) = result {
+        crate::log::warning!("Cannot write the state: {error}");
+    }
+    toast(&format!(
+        "{sender} sent a video, it is in the queue outside the restricted mode"
+    ));
+}
+
+pub fn share_current(target: &crate::flipflop::Target) {
+    if let Page::Video(entry) = current() {
+        crate::flipflop::share(target, &entry.url);
+    }
+}
+
 /// Puts the video at the end of the queue, unless it is there already.
 fn enqueue(entry: Entry) -> bool {
     crate::log::info!("adding {} to the queue", entry.id);
@@ -5298,6 +5354,7 @@ pub fn handle(response: Response) {
         }
         Response::Info { key, result } => {
             let on_page = current().key() == key;
+            received_details(&key, result.as_ref().ok());
 
             match result {
                 Ok(info) => {

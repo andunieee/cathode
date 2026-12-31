@@ -212,7 +212,7 @@ pub fn dir() -> PathBuf {
     cache_dir().join("tools")
 }
 
-fn find(program: &str) -> Option<PathBuf> {
+pub fn find(program: &str) -> Option<PathBuf> {
     let program = exe(program);
     let ours = dir().join(&program);
     if ours.is_file() {

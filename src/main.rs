@@ -18,6 +18,7 @@ mod dlna;
 mod extension;
 mod fetch;
 mod filter;
+mod flipflop;
 mod format;
 mod history;
 mod instance;
@@ -58,6 +59,7 @@ fn start(primary: instance::Primary, targets: &[String]) {
     remote::init();
     media::init();
     jellyfin::init();
+    flipflop::init();
     preferences::apply_style();
     open_targets(targets);
     primary.listen(|targets| {

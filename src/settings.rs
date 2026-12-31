@@ -97,6 +97,8 @@ pub struct Settings {
     pub jellyfin_token: String,
     /// Prefers downloading H.264 and AAC, which nearly every TV plays.
     pub tv_formats: bool,
+    /// Shares videos through the flipflop running here, and queues the ones that arrive in it.
+    pub flipflop: bool,
 }
 
 impl Default for Settings {
@@ -126,6 +128,7 @@ impl Default for Settings {
             jellyfin_server: false,
             jellyfin_token: String::new(),
             tv_formats: false,
+            flipflop: false,
         }
     }
 }

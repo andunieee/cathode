@@ -56,6 +56,10 @@ Cathode is a YouTube client for the desktop. Search for a video, hit play, and w
 - Not every TV plays every format: turn on "Download formats TVs can play" there to download H.264 from then on
 - With a firewall, let TCP port 17890 in for Chromecasts and DLNA, UDP port 1900 for DLNA, and TCP port 8096 and UDP port 7359 for Jellyfin. To find Chromecasts, UDP port 5353
 
+## Sharing with flipflop
+- With [flipflop](https://github.com/andunieee/flipflop) installed, turn it on in Settings → Network to send videos to your paired peers and groups from the video pages, while flipflop is running
+- YouTube and Rumble video links that arrive in flipflop are added to the end of the queue. In the restricted mode, the ones it doesn't allow go to the queue of the normal mode
+
 ## Links from the browser
 - Cathode handles `cathode://play/?url=<YouTube link>` links, and opens a running window instead of a new one
 - `packaging/cathode.user.js` is a userscript (Tampermonkey, Violentmonkey) that sends the page you are on to Cathode with `Alt+C`

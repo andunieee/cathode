@@ -7,6 +7,8 @@ use super::icons;
 use super::parts::*;
 use crate::app::{self, App};
 use crate::controls;
+use crate::flipflop;
+use crate::flipflop::Status;
 use crate::media;
 use crate::muted;
 use crate::nav;
@@ -668,9 +670,32 @@ fn network(k: &Kit, current: &Settings) -> El {
             el(),
         ));
     }
-    col()
+    let mut page = col()
         .child(group(k, "Media server", "", server))
-        .child(group(k, "Jellyfin", "", jellyfin))
+        .child(group(k, "Jellyfin", "", jellyfin));
+    if current.flipflop || flipflop::available() {
+        let status = match (current.flipflop, flipflop::status()) {
+            (false, _) => String::new(),
+            (true, Status::NotRunning) => "\nflipflop is not running".to_string(),
+            (true, Status::Failed(error)) => format!("\nflipflop doesn't answer: {error}"),
+            (true, Status::Running(targets)) => {
+                format!("\nRunning, with {} peers and groups", targets.len())
+            }
+        };
+        page = page.child(group(
+            k,
+            "flipflop",
+            "",
+            vec![switch(
+                k,
+                "Share with flipflop",
+                &format!("Send videos to your flipflop peers and groups from their pages, and add the ones they send to the queue{status}"),
+                current.flipflop,
+                preferences::set_flipflop,
+            )],
+        ));
+    }
+    page
         .child(group(
             k,
             "Formats",

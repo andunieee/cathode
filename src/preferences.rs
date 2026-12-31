@@ -3,6 +3,7 @@
 use crate::app;
 use crate::extension;
 use crate::fetch::Request;
+use crate::flipflop;
 use crate::jellyfin;
 use crate::media;
 use crate::nav;
@@ -38,6 +39,11 @@ pub fn set_jellyfin_server(on: bool) {
         jellyfin::stop();
     }
     save(|s| s.jellyfin_server = on);
+}
+
+pub fn set_flipflop(on: bool) {
+    save(|s| s.flipflop = on);
+    flipflop::check();
 }
 
 /// Makes the app light, dark or follow the system, as the settings say.
